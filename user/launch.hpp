@@ -694,15 +694,14 @@ inline bool fill_seeds(const Starter& starter, const char* program,
 }
 
 // A CPU node for the program: what the first QUOTA_SCHED entry of its manifest
-// asks for, held to at most BUDGET_US per PERIOD_US and never above the
-// interactive class; exactly that, interactive, if it asks for none (or 0).
-// A starter that sets `budget_us` holds its programs to that instead.
+// asks for, held to at most BUDGET_US per PERIOD_US; exactly that if it asks
+// for none (or 0). A starter that sets `budget_us` holds its programs to that
+// instead.
 inline Capability cpu_node(const Starter& starter,
                            const init::Manifest& manifest) {
   const uint64_t most = starter.budget_us != 0 ? starter.budget_us : BUDGET_US;
   uint32_t period = PERIOD_US;
   uint64_t budget = most;
-  uint8_t priority = init::PRIORITY_INTERACTIVE;
   for (uint32_t i = 0; i < manifest.count; ++i) {
     const init::ManifestEntry& entry = manifest.entries[i];
     if (entry.kind != init::MANIFEST_QUOTA_SCHED) {
@@ -716,12 +715,6 @@ inline Capability cpu_node(const Starter& starter,
     const uint64_t max_budget = most * period / PERIOD_US;
     budget = (entry.amount == 0 || entry.amount > max_budget) ? max_budget
                                                               : entry.amount;
-    if (entry.param >
-        priority) {  // a lower class; anything else stays interactive
-      priority = entry.param > init::PRIORITY_BATCH
-                     ? init::PRIORITY_BATCH
-                     : static_cast<uint8_t>(entry.param);
-    }
     break;
   }
   init::SchedDeriveRequest request{};
@@ -730,7 +723,6 @@ inline Capability cpu_node(const Starter& starter,
   request.budget_us = static_cast<uint32_t>(budget);
   request.period_us = period;
   request.term_us = init::SCHED_REVOCABLE;
-  request.priority_class = priority;
   with_reclaim(
       starter,
       [&] {

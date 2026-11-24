@@ -313,13 +313,12 @@ struct Launcher {
     }
   }
 
-  // QUOTA_SCHED: a node under the scheduler's root with the bandwidth and
-  // class asked for -- so not before the scheduler is up (step 7). The node
-  // page is paid from `sched_node_funding`.
+  // QUOTA_SCHED: a node under the scheduler's root with the bandwidth asked
+  // for -- so not before the scheduler is up (step 7). The node page is paid
+  // from `sched_node_funding`.
   Capability sched_node(const init::ManifestEntry& e) {
     if (!capability_is_valid(root_sched) || !capability_is_valid(sched_derive) ||
-        !capability_is_valid(sched_node_funding) || e.amount > UINT32_MAX ||
-        e.param > init::PRIORITY_BATCH) {
+        !capability_is_valid(sched_node_funding) || e.amount > UINT32_MAX) {
       return nullptr;
     }
     init::SchedDeriveRequest req{};
@@ -330,7 +329,6 @@ struct Launcher {
     // Permanent: `init` is gone once the system is up, so nobody would be
     // left to take it back.
     req.term_us = init::SCHED_PERMANENT;
-    req.priority_class = static_cast<uint8_t>(e.param);
     req.status = init::SCHED_BAD_REQUEST;
     reinterpret_cast<FnInvoke>(invoke)(sched_derive, bounded(&req));
     if (req.status != init::SCHED_OK) {
@@ -951,7 +949,6 @@ extern "C" int64_t compartment_main(Capability arg) {
     node.kind = init::MANIFEST_QUOTA_SCHED;
     node.amount = 10'000;  // budget, us
     node.count = 100'000;  // period, us
-    node.param = init::PRIORITY_NORMAL;
     const Capability sweeper_quota = up ? L.tmem_quota(64 * 1024) : nullptr;
     const Capability sweeper_node = up ? L.sched_node(node) : nullptr;
     const Capability sweeper_thread =
@@ -1049,7 +1046,6 @@ extern "C" int64_t compartment_main(Capability arg) {
     node.kind = init::MANIFEST_QUOTA_SCHED;
     node.amount = 25'000;  // budget, us
     node.count = 100'000;  // period, us
-    node.param = init::PRIORITY_INTERACTIVE;
     const Capability pager_quota = L.tmem_quota(64 * 1024);
     const Capability pager_node = L.sched_node(node);
     const Capability pager =

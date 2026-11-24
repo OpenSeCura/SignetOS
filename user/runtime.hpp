@@ -150,8 +150,7 @@ inline void print_manifest_entry(Capability invoke_gate, Capability uart_sentry,
       dec(e.amount);
       out("/");
       dec(e.count);
-      out(" us class ");
-      dec(e.param);
+      out(" us");
       break;
     case init::MANIFEST_ROOT:
     default:

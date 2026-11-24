@@ -151,7 +151,7 @@ User-space managers keep the rest:
 
 | Quota | What it budgets | Handles it enables | User right (`Load`) | Administrative right (`Store`) | Held by |
 | --- | --- | --- | --- | --- | --- |
-| **CPU** (scheduler) | CPU time per period, with a priority class and guarantee term | None: threads registered on it run | Register threads, query. | Derive, destroy. | the scheduler (root); the shell derives one per worker and program |
+| **CPU** (scheduler) | CPU time per period, with a guarantee term | None: threads registered on it run | Register threads, query. | Derive, destroy. | the scheduler (root); the shell derives one per worker and program |
 | **Disk** (filesystem) | Bytes and inodes under one root directory | Files under that directory | Open, read and list under its root. | Create, write and delete files; derive, destroy. | `fs` (root); the shell: `/home` with both rights, `/bin` with the user right only; one per program |
 | **Network** (network service) | Bytes sent and received, and sockets, within a reach (address prefix, ports, protocols) | Sockets within that reach | Open sockets, send and receive within its reach. | Derive, destroy. | `net` (root); the shell; one per program that asks |
 | **Heap** (heap service) | Bytes of blocks in one heap: each block's length plus a 16-byte header, charged until the freed block has been swept | Allocations: a sealed handle each, with its plain payload | Allocate blocks. | Derive, destroy; destroying a heap's root quota ends the heap. | whoever made the heap (its root quota), and whoever it derives quotas for; today the program `mstress`, and the shell's `heapstress`, which with `shared` makes one heap and derives one quota for the `mstress` copies it runs |
@@ -430,8 +430,8 @@ service):
      once, returning bandwidth to the parent and stopping its threads (§7).
 
 
-* **CPU quotas:** specify `budget / period`, priority class (at most the
-  parent's), and guarantee term: 
+* **CPU quotas:** specify `budget / period` and a guarantee term. There is
+  no priority: the quota whose period ends soonest runs first.
   A guarantee term allows a subquota to be derived as revocable anytime, 
   revocable after an amount of time or never revocable.
   **Revocable** (at any time), **Fixed term**
@@ -488,7 +488,7 @@ into the scheduler whenever a thread exits.
   capability** to the lock word so the scheduler can check who holds it without
   being able to write to the compartment's memory. While waiting, if the
   scheduler picks the waiting thread to run, **it runs the lock holder instead,
-  using the waiting thread's CPU budget and priority** (and following the chain
+  using the waiting thread's CPU budget** (and following the chain
   if that holder is waiting on another lock). This ensures a thread that ran out
   of budget—or had its CPU quota revoked—while holding a lock in a shared
   service is still given CPU time to finish and release the lock. When the lock

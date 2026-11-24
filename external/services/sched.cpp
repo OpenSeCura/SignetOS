@@ -53,10 +53,9 @@
  * ORDERING
  *   `pick` chooses among the threads that can run: those on a node with
  *   budget left that are READY, or that wait for a lock whose owner can run
- *   in their place (LOCKS). Priority classes are strict (RT before
- *   Interactive before Batch). Within a class the node served longest ago
- *   goes first, and within a node the thread chosen longest ago. A child's
- *   class is never more urgent than its parent's.
+ *   in their place (LOCKS). The node whose period ends soonest goes first,
+ *   then the node served longest ago, and within a node the thread chosen
+ *   longest ago.
  *
  * BUDGETS
  *   A node gets its budget C back every period T. The running thread's node
@@ -165,11 +164,11 @@
  *   `lock_wait` puts the caller to sleep (LOCK_WAIT), recorded as waiting for
  *   the owner. It is still offered to `pick`, and when it is chosen the owner
  *   runs in its place (`runs_for`), following owners that are waiting in
- *   turn: the waiter's node is charged (`paying`), and the owner runs in the
- *   waiter's class. That is how a stopped owner gets out of the way.
+ *   turn: the waiter's node is charged (`paying`). That is how a stopped
+ *   owner gets out of the way.
  *   `lock_wake` writes the next owner into the word and wakes it: waiters on
- *   a node before stopped ones, then the most urgent class, then the one
- *   waiting longest. A thread that ends holding a lock wakes its waiters,
+ *   a node before stopped ones, then the one waiting longest. A thread that
+ *   ends holding a lock wakes its waiters,
  *   and the first to try again gets the lock with SCHED_OWNER_DEAD. A wait
  *   that would close a loop of owners is refused with SCHED_DEADLOCK. A
  *   killed thread waits for a lock like any other, and holds it until it
@@ -263,7 +262,6 @@ struct alignas(16) QuotaSched {
   uint32_t budget_us;            // C, per period T
   uint32_t period_us;            // T
   uint32_t delegated_budget_us;  // children's C, normalised to our T
-  uint8_t priority_class;
   bool dying;                    // `destroy_subtree` is freeing it
   uint64_t guaranteed_until_us;  // not destroyed before this (DESTROYING)
   int64_t remaining_us;          // left this period; below 0, owed (BUDGETS)
@@ -388,6 +386,11 @@ inline uint32_t own_budget(const QuotaSched* n) {
   return sat_sub(n->budget_us, n->delegated_budget_us);
 }
 
+// When the node's current period ends.
+inline uint64_t period_end(const QuotaSched* n) {
+  return n->period_start_us + n->period_us;
+}
+
 // Share of the parent's period a child of (C, T) consumes, rounded up.
 inline uint64_t normalised_share(uint64_t c_child, uint64_t t_child,
                                  uint64_t t_parent) {
@@ -434,7 +437,7 @@ uint64_t guaranteed_until(uint64_t now, uint64_t term_us) {
 // if the table is full or `funding` cannot pay.
 QuotaSched* alloc_node(Capability funding, QuotaSched* parent,
                        uint32_t budget_us, uint32_t period_us,
-                       uint8_t priority_class, uint64_t guaranteed_until_us) {
+                       uint64_t guaranteed_until_us) {
   if (s_node_count >= MAX_NODES) {
     return nullptr;
   }
@@ -449,7 +452,6 @@ QuotaSched* alloc_node(Capability funding, QuotaSched* parent,
   n->parent = parent;
   n->budget_us = budget_us;
   n->period_us = period_us;
-  n->priority_class = priority_class;
   n->guaranteed_until_us = guaranteed_until_us;
   n->remaining_us = budget_us;
   n->period_start_us = now_us();
@@ -559,13 +561,13 @@ ThreadRec* runs_for(ThreadRec* t) {
   return nullptr;
 }
 
-// Whether `pick` prefers `a` to `b` (ORDERING): the more urgent class, then
-// the node served longer ago, then the thread chosen longer ago.
+// Whether `pick` prefers `a` to `b` (ORDERING): the node whose period ends
+// sooner, then the node served longer ago, then the thread chosen longer ago.
 bool chosen_before(const ThreadRec* a, const ThreadRec* b) {
   const QuotaSched* na = a->node;
   const QuotaSched* nb = b->node;
-  if (na->priority_class != nb->priority_class) {
-    return na->priority_class < nb->priority_class;
+  if (period_end(na) != period_end(nb)) {
+    return period_end(na) < period_end(nb);
   }
   if (na->last_run_us != nb->last_run_us) {
     return na->last_run_us < nb->last_run_us;
@@ -631,7 +633,7 @@ uint64_t next_event(uint64_t now) {
       when = t.wake_at_us;
     } else if (t.state != T_FREE && t.node != nullptr &&
                runs_for(&t) != nullptr) {
-      when = t.node->period_start_us + t.node->period_us;
+      when = period_end(t.node);
     }
     at = when < at ? when : at;
   }
@@ -768,14 +770,10 @@ bool waits_on(ThreadRec* t, const ThreadRec* target) {
 }
 
 // Which of two waiters gets a lock first: one on a node before a stopped one,
-// then the more urgent class, then the one that has waited longer.
+// then the one that has waited longer.
 bool goes_first(const ThreadRec* a, const ThreadRec* b) {
   if ((a->node != nullptr) != (b->node != nullptr)) {
     return a->node != nullptr;
-  }
-  if (a->node != nullptr &&
-      a->node->priority_class != b->node->priority_class) {
-    return a->node->priority_class < b->node->priority_class;
   }
   return a->lock_since_us < b->lock_since_us;
 }
@@ -815,14 +813,12 @@ extern "C" int64_t sched_quota_derive_entry(Capability arg) {
   }
   if (req->budget_us == 0 || req->period_us == 0 ||
       req->budget_us > req->period_us ||
-      req->priority_class > init::PRIORITY_BATCH ||
       !sealing::is_sealed_as(OType::QuotaVm, req->node_funding)) {
     return done(init::SCHED_BAD_REQUEST);
   }
-  // No more urgent than the parent, and guaranteed for no longer.
+  // Guaranteed for no longer than the parent.
   const uint64_t until = guaranteed_until(now_us(), req->term_us);
-  if (req->priority_class < parent->priority_class ||
-      until > parent->guaranteed_until_us) {
+  if (until > parent->guaranteed_until_us) {
     return done(init::SCHED_PERMISSION);
   }
   // Temporal conservation: C_c / T_c <= (C_p - D_p) / T_p.
@@ -831,7 +827,7 @@ extern "C" int64_t sched_quota_derive_entry(Capability arg) {
     return done(init::SCHED_BANDWIDTH);
   }
   QuotaSched* n = alloc_node(req->node_funding, parent, req->budget_us,
-                             req->period_us, req->priority_class, until);
+                             req->period_us, until);
   Capability handle = n != nullptr ? seal_node(n) : nullptr;
   if (!capability_is_valid(handle)) {
     if (n != nullptr) {
@@ -905,7 +901,6 @@ extern "C" int64_t sched_quota_query_entry(Capability quota, Capability arg) {
   req->period_us = n->period_us;
   req->threads = threads;
   req->children = children;
-  req->priority_class = n->priority_class;
   req->status = init::SCHED_OK;
   return req->status;
 }
@@ -1443,7 +1438,7 @@ extern "C" int64_t compartment_main(Capability arg) {
 
   // 1. Root node: the whole machine, funded from our own VM quota.
   QuotaSched* root = alloc_node(vm_quota, nullptr, init::SCHED_ROOT_PERIOD_US,
-                                init::SCHED_ROOT_PERIOD_US, init::PRIORITY_RT,
+                                init::SCHED_ROOT_PERIOD_US,
                                 init::SCHED_PERMANENT);
   if (root == nullptr) {
     return -1;

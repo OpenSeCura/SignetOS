@@ -77,8 +77,7 @@ uint64_t s_ticks_per_us = 10;  // `time` ticks per us (/cpus timebase-frequency)
 #define SHELL_MANIFEST(X)                                                      \
   M_QUOTA_VM(X, VM_QUOTA)                                                      \
   M_QUOTA_THREAD(X, THREAD_QUOTA, 256ULL * 1024 * 1024)                        \
-  M_QUOTA_SCHED(X, SCHED_QUOTA, 50'000, 100'000,                               \
-                ::signetos::init::PRIORITY_INTERACTIVE)                        \
+  M_QUOTA_SCHED(X, SCHED_QUOTA, 50'000, 100'000)                               \
   M_SYSCALL(X, SYS_VM_ALLOC, vm_allocate)                                      \
   M_SYSCALL(X, SYS_VM_DEALLOC, vm_deallocate)                                  \
   M_SYSCALL(X, SYS_QUOTA_VM_DERIVE, quota_vm_derive)                           \

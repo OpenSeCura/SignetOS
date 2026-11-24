@@ -94,7 +94,7 @@ constexpr size_t MANIFEST_NAME_BYTES = 96;  // ManifestEntry::name, NUL included
 //                 allocates asks for it here, like for any other quota
 //   QUOTA_SCHED   a `quota_sched` node derived under the launcher's own, for
 //                 as long as the launcher chooses: amount = budget C (us),
-//                 count = period T (us), param = priority class (PRIORITY_*)
+//                 count = period T (us)
 //   MMIO          name = a device window: "uart", "plic", "virtio"
 //   DMA           amount = bytes of physically contiguous memory
 //   QUOTA_THREAD  amount = bytes of thread memory, as an ADMIN QuotaThreadMem
@@ -139,7 +139,7 @@ struct alignas(16) ManifestEntry {
   uint32_t count;           // SYSCALL: id; ROOT; OTYPE; QUOTA_SCHED: period (us)
   uint64_t amount;          // DMA, QUOTA_THREAD, own QUOTA_DISK: bytes;
                             // QUOTA_SCHED: budget (us)
-  uint64_t param;           // QUOTA_SCHED: priority class (PRIORITY_*)
+  uint64_t param;           // unused: 0
   char name[MANIFEST_NAME_BYTES];  // SERVICE, DIR, FILE, QUOTA_DISK, MMIO; NUL-terminated
 };
 static_assert(sizeof(ManifestEntry) == 128, "ManifestEntry is 128 bytes");
@@ -285,10 +285,9 @@ inline const char* manifest_syscall_name(uint32_t id) {
 #define M_QUOTA_THREAD(X, slot, bytes)                                       \
   X(slot, ::signetos::init::MANIFEST_QUOTA_THREAD,                           \
     ::signetos::init::MANIFEST_REQUIRED, 0, 0, bytes, 0, "")
-#define M_QUOTA_SCHED(X, slot, budget_us, period_us, priority_class)         \
+#define M_QUOTA_SCHED(X, slot, budget_us, period_us)                         \
   X(slot, ::signetos::init::MANIFEST_QUOTA_SCHED,                            \
-    ::signetos::init::MANIFEST_REQUIRED, 0, period_us, budget_us,            \
-    priority_class, "")
+    ::signetos::init::MANIFEST_REQUIRED, 0, period_us, budget_us, 0, "")
 #define M_ROOT_OPT(X, slot, which)                                           \
   X(slot, ::signetos::init::MANIFEST_ROOT, 0, 0, which, 0, 0, "")
 #define M_OTYPE(X, slot, otype)                                              \

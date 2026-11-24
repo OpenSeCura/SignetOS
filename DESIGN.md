@@ -119,8 +119,9 @@ The present build makes these simplifications, each expanded below:
 
 * **One hart does all the work.** Secondary harts are brought up and then
   park (§4.4).
-* **The scheduler is currently round-robin** with per-node budgets,
-  lazy replenishment and budgets enforced at the kernel's 10 ms tick (§2.6).
+* **The scheduler is simple:** per-node budgets, the node whose period ends
+  soonest runs first, lazy replenishment, and budgets enforced at the
+  kernel's 10 ms tick (§2.6).
 * **A revocation sweep runs when a compartment starts one, and in the
   background.** Nothing stops the machine to scan memory: a page is checked
   before the first capability is loaded from it, or by the sweeper thread.
@@ -450,17 +451,16 @@ away: the quota closes and is freed once the manager releases its pages.
 ##### `quota_sched` node
 
 A node holds a budget and period (C/T), the bandwidth delegated to its
-children, a priority class, the budget left for the current period (or the
-overrun it still owes, §2.6), and until when its parent may not take it back.
-The root covers 100 % of CPU bandwidth, is in the `RT` class and is
-permanent. It is funded from the scheduler's own quota.
+children, the budget left for the current period (or the overrun it still
+owes, §2.6), and until when its parent may not take it back. The root covers
+100 % of CPU bandwidth and is permanent. It is funded from the scheduler's
+own quota.
 
 There is one kind of handle to a node, and whoever holds it can register
-threads on it, derive children from it and query it. A child is never in a
-more urgent class than its parent. Taking a node's time back needs its
-parent's handle (`sched.quota_destroy(parent, child)`), so a holder can never
-revoke its own node or anything above it. When it derives a child, the deriver
-chooses how long the child is guaranteed:
+threads on it, derive children from it and query it. Taking a node's time
+back needs its parent's handle (`sched.quota_destroy(parent, child)`), so a
+holder can never revoke its own node or anything above it. When it derives a
+child, the deriver chooses how long the child is guaranteed:
 
 | Kind | Can be destroyed | Use it when |
 | --- | --- | --- |
@@ -554,8 +554,9 @@ thread is running from `utidc`.
    tick period (10 ms) and re-arms the timer.
 3. **Thread tables and bandwidth tracking in user memory**, debited with no
    syscalls.
-4. **Ordering.** Priority classes are strict. Within a class the node served
-   longest ago goes first, and within a node the thread chosen longest ago.
+4. **Ordering.** There is no priority. The node whose period ends soonest
+   goes first, then the node served longest ago, and within a node the
+   thread chosen longest ago.
 5. **Exhaustion and replenishment.** A node gets its budget back every
    period. It is charged at every tick and every switch, and a node with no
    budget left is not picked, so it can overrun by up to a tick. The overrun
@@ -580,9 +581,8 @@ thread is running from `utidc`.
    whole subtree share the parent's own time.
 8. **Bandwidth inheritance.** A thread waiting for a lock is still offered to
    `pick`, and when it is chosen the lock's owner runs in its place, charged
-   to the waiter's node and in the waiter's class, following owners that are
-   waiting in turn. That is how a stopped or depleted owner gets out of the
-   way.
+   to the waiter's node, following owners that are waiting in turn. That is
+   how a stopped or depleted owner gets out of the way.
 9. **Contended synchronisation.** A lock is a word in the memory of the
    compartment whose state it protects, holding the owner's tid, which a
    thread reads from `utidc` (the kernel keeps it up to date on every switch).
@@ -608,6 +608,8 @@ interrupt.
 * run queues: tables are static and every pick is a linear scan;
 * a replenishment queue: replenishment is computed lazily at pick time;
 * budget enforcement finer than the kernel's tick (item 5);
+* a node that sleeps into its period and then wants its whole budget before
+  the period ends can take time another node was counting on;
 * `wake(tid)` is unprotected: **anyone may wake any tid**;
 * a lock's waiters lend their time to whichever thread the lock word names,
   and a compartment can write any tid there. It can only give its own time
@@ -741,7 +743,7 @@ header points to.
     exceptions are not bindable and no launcher can meet it; §3.6.)
   * `QUOTA_VM`: the VM quota the compartment is funded from.
   * `QUOTA_THREAD`: a thread-memory quota.
-  * `QUOTA_SCHED`: a `quota_sched` node (budget, period, class).
+  * `QUOTA_SCHED`: a `quota_sched` node (budget, period).
   * `ROOT`: one of the system's root quotas.
   * `OTYPE`: a hardware sealing authority (`OType::QuotaSched`,
     `OType::QuotaDisk`, `OType::TypeKey`, `OType::SealedObject`,
@@ -841,7 +843,7 @@ filesystem; which is which is a build detail.
 | 6 | `sched` | `OType::QuotaSched`, the PLIC window and the `trap_wait` gate. Init creates the interrupt handler's thread on the scheduler's interrupt entry and installs it (§3.6). |
 | 7 | — | Device interrupts: init routes the UART's and `blk`'s PLIC sources through the scheduler (`irq_route`, init-only) and hands each driver its `irq_wait`; `blk` also gets the scheduler's entries, so it sleeps instead of polling. |
 | 7b | `heap` | Started only once the scheduler and the sweeper (§4.2) run, because it takes freed memory back by revocation. `OType::QuotaHeap` and `OType::HeapAllocation`, the memory and revocation syscalls, and the scheduler's lock and `block` entries. It publishes `heap.*` itself and hands nothing back (§5.7.1). |
-| 8 | `shell` | Per its manifest: its VM quota, a thread-memory quota, a permanent `quota_sched` node (`INTERACTIVE`, 50 ms per 100 ms), `/home` as an ADMIN `quota_disk` (adopting what is already there), and `/bin` as a read-only OP view. Init then creates **the only thread it ever creates**: the shell's, paid from the shell's thread-memory quota and registered under the shell's node. |
+| 8 | `shell` | Per its manifest: its VM quota, a thread-memory quota, a permanent `quota_sched` node (50 ms per 100 ms), `/home` as an ADMIN `quota_disk` (adopting what is already there), and `/bin` as a read-only OP view. Init then creates **the only thread it ever creates**: the shell's, paid from the shell's thread-memory quota and registered under the shell's node. |
 | 9 | — | Hand `sched.run` to the kernel, scrub its own syscall entries, and exit. |
 
 ### 3.2 Creating and loading a new compartment
@@ -897,7 +899,7 @@ Once loaded, a compartment is passive; a thread has to enter it.
    quota, which returns a suspended thread.
 3. Register the thread with the scheduler under the new quota.
 4. The scheduler dispatches the thread with `sys_thread_switch` when its
-   class and budget allow.
+   node has budget and its turn comes.
 
 The node is revocable. If its manifest asks, the program holds the node in its
 own table too; the shell destroys it through its own node, which the program
@@ -1575,9 +1577,9 @@ still works from page-granular `sys_vm_allocate` and static arrays.
 
 | Entry | Purpose |
 | --- | --- |
-| `sched.quota_derive` | Derive a child node (budget, period, class, term) from its parent's handle. Admission-checked. The class may not be more urgent than the parent's, nor the guarantee longer (§2.4). |
+| `sched.quota_derive` | Derive a child node (budget, period, term) from its parent's handle. Admission-checked. The guarantee may not be longer than the parent's (§2.4). |
 | `sched.quota_destroy` | Destroy a child node through its parent's handle, with everything derived under it. Threads on them stop. Refused while a fixed term runs (§2.4, §2.6). |
-| `sched.quota_query` | Report a node's budget, period, class, guarantee and children, and the threads registered on it and below. The shell polls it to know a program's thread has gone. |
+| `sched.quota_query` | Report a node's budget, period, guarantee and children, and the threads registered on it and below. The shell polls it to know a program's thread has gone. |
 | `sched.thread_register` | Register a thread under a node, or move a stopped thread onto one. The thread is unregistered automatically when it exits. |
 | `sched.yield` | Charge the running node and pick again. |
 | `sched.block` | Sleep until woken or until an optional timeout. A wake that arrives before the block is remembered. A woken thread runs when it is next picked, so not before its node has budget. It may return spuriously, so callers loop. The caller's tid, which `wake` takes, is in `utidc` (`runtime.hpp`, `self_tid`). |

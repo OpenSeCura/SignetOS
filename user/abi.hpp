@@ -262,9 +262,9 @@ struct alignas(16) HeapInfo {
 //
 // There is one kind of handle to a node, and whoever holds it has full use of
 // the node's time: registering threads on it, deriving from it, querying it.
-// A child may not be of a more urgent class than its parent, nor guaranteed
-// for longer. Taking a node's time back is not something its own handle can
-// do: `quota_destroy` needs the handle of the node it was derived from, and is
+// A child may not be guaranteed for longer than its parent. Taking a node's
+// time back is not something its own handle can do: `quota_destroy` needs
+// the handle of the node it was derived from, and is
 // refused until the term it was derived with has ended (`term_us`). It removes
 // the node and everything derived under it, and every thread on them stops at
 // once. A stopped thread keeps its state and its registration; it carries on
@@ -281,11 +281,6 @@ struct alignas(16) HeapInfo {
 // if no waiter remains). If the owner ended holding the lock, the next waiter
 // gets it with SCHED_OWNER_DEAD. `word` is an unsealed Load capability to the
 // 8-byte word; the scheduler never writes to it.
-
-constexpr uint8_t PRIORITY_RT          = 0;
-constexpr uint8_t PRIORITY_INTERACTIVE = 1;
-constexpr uint8_t PRIORITY_NORMAL      = PRIORITY_INTERACTIVE;
-constexpr uint8_t PRIORITY_BATCH       = 2;
 
 // The root node: the whole machine, C = T.
 constexpr uint32_t SCHED_ROOT_PERIOD_US = 1'000'000;
@@ -322,8 +317,6 @@ struct alignas(16) SchedDeriveRequest {
   uint64_t term_us;         // in: SCHED_REVOCABLE, SCHED_PERMANENT or a term
   uint32_t budget_us;       // in: C
   uint32_t period_us;       // in: T (>= C)
-  uint8_t priority_class;   // in: PRIORITY_*, no more urgent than the parent's
-  uint8_t pad_[7];
   int64_t status;           // out: SCHED_*
 };
 
@@ -335,8 +328,6 @@ struct alignas(16) SchedQueryRequest {
   uint32_t period_us;       // out
   uint32_t threads;         // out: registered on it and on the nodes under it
   uint32_t children;        // out: nodes derived directly from it
-  uint8_t priority_class;   // out
-  uint8_t pad_[7];
   int64_t status;           // out: SCHED_*
 };
 
