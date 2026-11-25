@@ -14,30 +14,6 @@
  * limitations under the License.
  */
 
-/*
- * trap.cpp - SignetOS trap dispatch: interrupts and faults
- *
- * Called from _early_trap_entry (early_trap.S) when a synchronous exception or
- * asynchronous interrupt reaches the machine trap vector. Everything runs in
- * M-mode and nothing is delegated, so that is every trap there is.
- *
- * A synchronous fault raised by kernel code (`mepcc` carries AccessSystemRegs)
- * is a kernel bug: `debug::trap_report()` prints it and halts.
- *
- * A fault in compartment code goes to that compartment's fault handler
- * (fault.hpp, `dispatch_fault`), on the faulting thread. Every interrupt, and
- * a thread that must wait for a page, wakes this hart's interrupt handler
- * thread (thread.hpp, THE INTERRUPT HANDLER): the interrupted thread stays
- * parked in the `TrapFrame` the trap vector pushed, and the handler is
- * resumed from where it waits. Nothing is asked of the interrupted thread,
- * so an interrupt never ends one.
- *
- * An interrupt with no handler waiting is silenced at its source on this
- * hart (`irq::silence`) and returned from.
- *
- * Who the interrupts go to, the tick, and each hart's `mie` are irq.cpp's.
- */
-
 #include <signetos/asm_macros.h>
 #include <signetos/compartment.hpp>
 #include <signetos/debug/report.hpp>
@@ -83,11 +59,7 @@ namespace signetos::trap {
 namespace {
 
 
-// The stack a fault handler runs on: everything below the faulting `csp`, in
-// the same slice (`switcher::narrow_stack`). It must not be the kernel stack
-// the `TrapFrame` sits on, or the handler could read the faulting registers
-// out of it.
-// `frame` carries that stack's bounds.
+// The stack a fault handler runs on.
 Capability handler_stack(Capability interrupted_sp, uint64_t min_stack,
                          TrapFrame* frame, Status* out_status) {
   Capability h_sp =
@@ -114,35 +86,26 @@ Capability unwind_sentinel() {
   return reinterpret_cast<Capability>(static_cast<uintptr_t>(1));
 }
 
-// Sets fault frame `frame` up for `entry`, the compartment's fault handler,
-// to run on `h_sp` (the trap vector zeroes it below its address before
-// entering it, early_trap.S step 3) with the ErrorState `es` in `ca0` and
-// `mtval2` in `a3`, and returns the sentry `_early_trap_entry` enters it
-// through.
+// Sets `frame` up to run the compartment's fault handler; returns its sentry.
 Capability deliver(TrapFrame* frame, const sentry::Entry& entry,
                    Capability h_sp, Capability es, uint64_t mtval2) {
-  // `frame->active_kernel_sp` was written by the trap vector at push
-  // (asm_macros.h, FRAME LINK).
+  // `frame->prev_ksp` was written by the trap vector at push
   thread::set_kernel_sp(reinterpret_cast<Capability>(frame));
   frame->handler_sp = h_sp;
   frame->handler_rw_table = entry.table;
-  // Whose code runs above this frame (WHO FAULTED).
+  // Who faulted.
   frame->handler_comp = entry.owner;
   frame->handler_ca0 = es;
   frame->handler_a3 = mtval2;
   frame->flags = TRAP_FLAG_FAULT;
 
-  // The handler runs with the faulting code's MIE (asm_macros.h, INTERRUPT
-  // MASKING RULE). `mstatus` is as the trap left it: its MPIE is that MIE
-  // (the dispatcher runs masked, so nothing has changed it since). The copy
-  // recorded here is what `__signetos_trap_return` resumes the faulting code
-  // with.
+  // The comapartment fault handler runs with the MIE of the faulting code.
   uint64_t mstatus = 0;
   __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
   frame->mstatus = mstatus;
   frame->handler_mie = (mstatus & MSTATUS_MPIE) != 0 ? MSTATUS_MIE : 0;
 
-  // User-space trap delivery: verify that the handler's hardware sentry
+  // User-space trap delivery: verify that the handler's sentry
   // (`ct0`), stack (`csp`), capability table (`ca4`/`cgp`) and first argument
   // (`ca0`) are restricted and do not overlap kernel memory before
   // `early_trap.S` enters it.
@@ -209,7 +172,7 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
   // WHO FAULTED: the frame beneath this one entered the code that was
   // running and recorded whose it is; with nothing beneath, it is the
   // thread's initial compartment.
-  const Capability below = frame->active_kernel_sp;
+  const Capability below = frame->prev_ksp;
   Capability handle = nullptr;  // the faulting compartment
   switch (unwind::kind_at(below)) {
     case unwind::KIND_RETURN_FRAME: {
@@ -252,6 +215,7 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
   if (x == nullptr) {
     // Destroyed while its code ran (swept or not): nobody to hand it to, and
     // whoever is beneath hears what it would have on any other return.
+    
     return unwind_now(frame, Status::CompartmentDestroyed);
   }
 
@@ -335,15 +299,7 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
   frame->handler_sp = nullptr;
   frame->handler_ca0 = nullptr;
 
-  // A synchronous fault raised by kernel code is a kernel bug, and no
-  // compartment's handler may stand in for the kernel: report and halt. Kernel
-  // code is known by its PCC: only the kernel's own text runs with
-  // AccessSystemRegs; every compartment entry, including the kernel-text
-  // stubs the test suites run as compartments, is CodeRx without it. An
-  // interrupt on kernel code is not a fault -- the switcher unmasks a few
-  // instructions before it returns to its caller, and the trap vector a few
-  // before it enters an exception handler and after it comes back -- and is
-  // delivered like any other.
+  // The kernel must not fault: if it does, report and halt.
   if (!async &&
       (capability_get_perms(frame->mepcc) & perms::AccessSystemRegs) != 0) {
     debug::trap_report("raised by kernel code (mepcc carries AccessSystemRegs)",
@@ -395,13 +351,7 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
     pager = vm::pager_tid();
   }
 
-  // Wake this hart's interrupt handler (thread.hpp, THE INTERRUPT HANDLER):
-  // the interrupted thread stays parked in `frame`, and this does not
-  // return. The tick is re-armed first: that clears MTIP, and the period
-  // does not drift with the handler's running time. With no handler waiting
-  // -- none installed on this hart, or it has ended -- the interrupt is
-  // silenced on this hart and the interrupted PC resumed. A thread waiting
-  // for a page with nobody to tell just runs again.
+  // Wake this hart's interrupt handler, the interrupted thread stays parked in `frame`.
   if (async && mcause == IRQ_M_TIMER) {
     irq::rearm_tick();
   }
@@ -412,16 +362,7 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
 }
 
 extern "C" uint64_t __signetos_trap_return(Capability ret) {
-  // Pop the frame the fault handler was entered from (unwind.hpp). It is
-  // resumed only on the handler's INSTALL_CONTEXT verdict (`ret`'s address),
-  // with the context it left (fault.hpp); otherwise the faulting code is
-  // abandoned and the frame beneath it gets the fault's status -- or, if its
-  // compartment has been destroyed and swept while the handler ran, the
-  // nearest live frame beneath does. The top frame must be a `TrapFrame` the
-  // dispatcher set up for a handler, not something else reached through a
-  // stashed trap-return sentry (e.g. a handler's own `ReturnFrame` from a
-  // call into itself); `resume` refuses anything else before it reads from
-  // the frame.
+  // Pop the frame the fault handler was entered from.
   const bool top_ok =
       unwind::kind_at(thread::current_kernel_sp()) == unwind::KIND_TRAP_FRAME;
   const unwind::Kind kind = unwind::resume(unwind::KIND_TRAP_FRAME, ret,

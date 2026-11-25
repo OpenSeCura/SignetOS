@@ -124,7 +124,7 @@ Capability narrow_stack(Capability caller_sp, uint64_t min_stack,
 static Capability active_slice(Capability ksp) {
   // A fault handler runs inside the slice of the code that faulted.
   while (unwind::kind_at(ksp) == unwind::KIND_TRAP_FRAME) {
-    ksp = reinterpret_cast<const trap::TrapFrame*>(ksp)->active_kernel_sp;
+    ksp = reinterpret_cast<const trap::TrapFrame*>(ksp)->prev_ksp;
   }
   return unwind::kind_at(ksp) == unwind::KIND_RETURN_FRAME
              ? reinterpret_cast<const ReturnFrame*>(ksp)->callee_sp

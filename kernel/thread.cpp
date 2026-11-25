@@ -376,7 +376,7 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   frame->t[2] = reinterpret_cast<Capability>(
       static_cast<uintptr_t>(MSTATUS_MIE));
   frame->a[0] = initial_arg;
-  frame->active_kernel_sp = kstack_top;
+  frame->prev_ksp = kstack_top;
   __asm__ volatile("auipcc %0, 0" : "=C"(frame->mepcc));
   frame->mepcc = capability_set_address(
       frame->mepcc,
@@ -462,7 +462,7 @@ extern "C" void __signetos_thread_dispatch(Capability thread_handle,
     return refuse(Status::InvalidCapability);
   }
 
-  // `saved_frame->active_kernel_sp` was written by `sys_thread_switch` at
+  // `saved_frame->prev_ksp` was written by `sys_thread_switch` at
   // push (asm_macros.h, FRAME LINK).
 
   // What the outgoing context sees in `a0` when it is resumed: 0, i.e.
@@ -622,7 +622,7 @@ void exit(int exit_status) {
 
   auto* host_frame = reinterpret_cast<trap::TrapFrame*>(host_sp);
   host_frame->a[0] = nullptr;  // Status::Ok (0)
-  set_kernel_sp(host_frame->active_kernel_sp);
+  set_kernel_sp(host_frame->prev_ksp);
 
   __thread_exit_to_host(t, host_sp);
 }

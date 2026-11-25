@@ -72,7 +72,7 @@ _early_trap_entry:
     caddi   ct0, ct0, -TRAP_FRAME_SIZE  /* ct0 = frame base */
     csc     ct1,  80(ct0)               /* frame->t[1]; ct1 is scratch below */
     caddi   ct1, ct0, TRAP_FRAME_SIZE   /* ct1 = original ksp */
-    csc     ct1, FRAME_LINK(ct0)        /* frame->active_kernel_sp */
+    csc     ct1, FRAME_LINK(ct0)        /* frame->prev_ksp */
     csrrw   ct1, mscratchc, ct1         /* ct1 = trapped ct0, mscratchc = ksp */
     csc     ct1,  64(ct0)               /* frame->t[0] = trapped ct0 */
     csc     cra,   0(ct0)

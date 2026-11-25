@@ -126,7 +126,7 @@ struct alignas(16) TrapFrame {
   Capability ra;                //   0
   Capability sp;                //  16
   Capability gp;                //  32
-  Capability active_kernel_sp;  //  48 FRAME LINK (asm_macros.h), written
+  Capability prev_ksp;          //  48 FRAME LINK (asm_macros.h), written
                                 //     at push
   Capability t[7];              //  64..160
   Capability s[12];             // 176..352

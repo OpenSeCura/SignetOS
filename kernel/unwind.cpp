@@ -37,7 +37,7 @@ static_assert(KIND_NONE == UNWIND_NONE &&
                   KIND_TRAP_FRAME == UNWIND_TRAP_FRAME,
               "unwind::Kind must match the UNWIND_* codes the assembly tests");
 static_assert(offsetof(switcher::ReturnFrame, prev_ksp) == FRAME_LINK &&
-                  offsetof(trap::TrapFrame, active_kernel_sp) == FRAME_LINK,
+                  offsetof(trap::TrapFrame, prev_ksp) == FRAME_LINK,
               "every kernel frame keeps its link at FRAME_LINK");
 static_assert(offsetof(switcher::ReturnFrame, tp) == RET_FRAME_TP &&
                   offsetof(trap::TrapFrame, tp) == FRAME_TP,
@@ -157,7 +157,7 @@ Kind resume(Kind expected_top, Capability value, uint64_t verdict) {
       zero_slice(f->callee_sp);
     } else {
       auto* f = reinterpret_cast<trap::TrapFrame*>(ksp);
-      thread::set_kernel_sp(f->active_kernel_sp);  // pop
+      thread::set_kernel_sp(f->prev_ksp);  // pop
       // The interrupted code is live if `mepcc` still has its tag; it is
       // resumed as if its handler had returned. A fault frame (fault.hpp)
       // only on the INSTALL_CONTEXT verdict of the handler that just

@@ -70,14 +70,6 @@ bool same_quota(Capability a, Capability b) {
          capability_get_base(a) == capability_get_base(b);
 }
 
-// The record for the allocation BASED at `va`, searched across every page in
-// this compartment's chain, whichever quota funded it. `out_funder` receives
-// the quota that paid, which is the funder of the page holding the record.
-//
-// Matching on the base means a capability pointing into the middle of an
-// allocation does not find it, and a compartment that does not own the range
-// does not find it either -- it is not in this chain.
-//
 // TODO: this is very slow. It reads every record on every page until it hits a
 // match, so a compartment holding N allocations costs O(N) per lookup, and a
 // miss always costs the full N. Every free touches it. A sorted structure or a
@@ -104,10 +96,6 @@ Range* find_range(Capability comp_page, uint64_t va, Capability* out_funder) {
 }
 
 // A free record on a page funded by `mem_quota`, or null if there is none.
-//
-// Pages funded by other quotas are skipped even when they have room: a quota
-// pays for its own bookkeeping and no one else's.
-//
 // TODO: also very slow, and worse than find_range -- the free slot is usually
 // on the last matching page, so this walks nearly the whole chain on every
 // allocation. A per-quota free list would make it O(1).
@@ -129,7 +117,7 @@ Range* find_free_record(Capability comp_page, Capability mem_quota) {
 
 // True if [base, base + len) lies wholly inside one allocation recorded in
 // this compartment's range chain. With `interior`, it must also leave out the
-// allocation's first byte (revoke.hpp, WHO MAY REVOKE).
+// allocation's first byte.
 bool owns(Capability comp_page, uint64_t base, uint64_t len,
           bool interior = false) {
   const Compartment* c = reinterpret_cast<const Compartment*>(comp_page);
@@ -176,11 +164,6 @@ EntryRecord* find_free_entry(Capability comp_page) {
 
 // Unseals `handle` and returns a writable kernel capability to the whole
 // page the compartment occupies.
-//
-// `yunseal` proves the handle came from this kernel, since only the holder of
-// the OTYPE_COMPARTMENT authority can produce CT 13. The handle is bounded to
-// `sizeof(Compartment)` and stores `self_page` at offset 0 so the kernel loads
-// the full-page capability directly from the unsealed struct.
 Capability unseal(Capability handle) {
   // `LoadMutable` is required on top of the usual `Load | LoadCapability`:
   // without it the table capabilities read back through the handle would
@@ -193,9 +176,7 @@ Capability unseal(Capability handle) {
 
 // The compartment's sealed handle, minted from its page: bounded to the
 // struct (so unsealing it cannot reach the table) and carrying every
-// permission of the page, which includes all that `unseal` asks for. `create`
-// hands this out, and entry records and fault entries keep it as their owner
-// (`add_entry`, `fault_entry`); it never leaves the kernel from there.
+// permission of the page, which includes all that `unseal` asks for.
 Capability canonical_handle(Capability page) {
   Capability handle = capability_set_bounds(page, sizeof(Compartment));
   return sealing::seal_as(OType::Compartment, handle);
@@ -690,10 +671,8 @@ Status deallocate(Capability comp, Capability mem_quota,
     return Status::InvalidCapability;
   }
 
-  // Searched in THIS compartment's chain, so finding it is what proves
-  // ownership -- another compartment's allocation is not in here. The
-  // capability is used only for its base, so a narrowed one pointing into the
-  // middle matches nothing rather than freeing a fraction.
+  // Searched in this compartment's chain, so finding it is what proves
+  // ownership
   Capability funder = nullptr;
   Range* range =
       find_range(comp_page, capability_get_base(mem_capability), &funder);
@@ -736,12 +715,7 @@ Capability cow(Capability comp, Capability mem_quota, Capability src_memory,
   if (!capability_has_perms(src_memory, perms::Load)) {
     return fail_with(out_status, Status::InsufficientPermission);
   }
-  // Only global memory may be cloned. A local source is a thread stack (or
-  // derived from one), and this body runs on a slice of the caller's stack
-  // (switch.S, `.Lenter_kernel`): the copy below would pick up, tags intact,
-  // the capabilities the kernel itself spilled there -- this frame and the
-  // dead frames of `allocate()` and its callees. A stack is not something to
-  // clone anyway; it can only ever hold its own thread's state.
+  // Only global memory may be cloned.
   if (!capability_has_perms(src_memory, perms::Global)) {
     return fail_with(out_status, Status::InsufficientPermission);
   }
@@ -855,19 +829,13 @@ Status destroy(Capability handle) {
       p = next;
     }
     c->entries = nullptr;
-    // The fault handler names a record just cleared; drop it too.
     c->fault_handler = nullptr;
 
-    // The page is quarantined below, not unmapped, so a stale handle still
-    // reaches the struct; unseal() refuses it because FLAG_LIVE is clear
-    // (above) and self_page is null.
     c->self_page = nullptr;
   }
 
   __atomic_fetch_sub(&s_live_count, 1, __ATOMIC_RELAXED);
 
-  // Last, because everything above reads through it. The UID is deliberately
-  // not reclaimed.
   quota::owe(funding, vm::free_pages(comp_page));
   return Status::Ok;
 }
@@ -943,8 +911,7 @@ bool owns_inside(Capability comp, uint64_t base, uint64_t len,
   return true;
 }
 
-// TODO: slow for the same reason -- counts by reading every record on every
-// page, with no early exit. A running total on the Compartment would remove it.
+// TODO: slow
 size_t range_count(Capability comp) {
   Capability comp_page = unseal(comp);
   if (!capability_is_valid(comp_page)) {

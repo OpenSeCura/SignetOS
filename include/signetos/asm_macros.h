@@ -52,7 +52,7 @@
  *        0       ra                 cra
  *       16       sp                 csp
  *       32       gp                 cgp
- *       48       active_kernel_sp   FRAME LINK: kernel SP above this frame
+ *       48       prev_ksp           FRAME LINK: kernel SP above this frame
  *       64..160  t[0..6]            ct0..ct6
  *      176..352  s[0..11]           cs0..cs11
  *      368..480  a[0..7]            ca0..ca7
