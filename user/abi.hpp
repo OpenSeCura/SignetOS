@@ -461,24 +461,39 @@ struct alignas(16) BlkInterface {
 //   int64_t    fs.freeze(Capability file)
 //   int64_t    fs.stat(Capability handle, FsStat* out)
 //   int64_t    fs.link(Capability dir, const char* path, Capability target, uint32_t rights, Capability payer)
+//   int64_t    fs.pay(Capability handle, Capability payer)
 // Errors: status_cap(FS_*), or a negative FS_*. A null `dir` to fs.create
 // makes a temporary, opened through `payer`; it is removed, and `payer`
 // refunded, when the handle fs.create returned is closed, unless it was moved
 // into a directory first. A write that extends a file needs ADD on `payer`,
-// the quota that pays for the file; otherwise `payer` may be null. fs.quota
-// makes quota `name` of `parent`, or sets the limit of the one already there:
-// growing takes from `parent`, shrinking stops at what it has used. It needs
-// CHANGE on `parent`, and ADD too to make or grow one; the handle has
-// `parent`'s rights. fs.remove removes `path` and everything in it; removing a
-// link removes the link, not what it names; a quota can only be removed once
-// it pays for nothing (FS_IN_USE). fs.move moves entry `from_path` of `from`
-// to `path` of `dir`: it needs every right on the directory the entry is in,
-// through `from`, and ADD on the destination (CHANGE too to replace a file
-// there). A temporary is moved with its own handle as `from` and `from_path`
-// "". The entry keeps its payer; a link cannot be moved. A new name longer
-// than FS_NAME_INLINE bytes takes blocks of its own: `payer` pays for them,
-// and needs ADD and to be the quota that pays for the entry. Otherwise
-// `payer` may be null.
+// which must be the quota paying for the file or an ancestor of it (if the
+// file's payer is closed or out of room, the ancestor takes over paying for
+// the file); otherwise `payer` may be null. fs.quota makes quota `name` of
+// `parent` (FS_EXISTS if it is there already), with `limit` bytes taken from
+// `parent`. The limit is fixed for good: for more room, close or replace it
+// with another quota. It needs CHANGE and ADD on `parent`; the handle has
+// `parent`'s rights. A null `name` makes a temporary quota: it has no name,
+// and ends when the handle fs.quota returned is closed. Nothing is removed
+// then: `parent` pays for what it paid for, and has the rest of `limit` back.
+// Only temporary quotas can be made out of a temporary one.
+// fs.pay makes `payer` pay for a file or directory from now on (the
+// directory itself, not what is in it) and refunds the quota that did: it
+// needs CHANGE on `handle` and ADD on `payer`, and `payer` must be a quota
+// the one that did was made out of, directly or further up (FS_PERMISSION
+// otherwise). When every quota on the chain from the old payer up to `payer`
+// is closed, the refund drains into `payer` without requiring duplicate room.
+// fs.remove removes `path` and everything in it; removing a link removes the
+// link, not what it names. Removing a quota closes it and every quota beneath
+// it: handles on them become invalid, their names are freed, unused headroom
+// returns to the parent immediately, and non-empty closed quotas stay as
+// draining records until their last entry or child is gone. fs.move moves
+// entry `from_path` of `from` to `path` of `dir`: it needs every right on the
+// directory the entry is in, through `from`, and ADD on the destination
+// (CHANGE too to replace a file there). A temporary is moved with its own
+// handle as `from` and `from_path` "". The entry keeps its payer; a link
+// cannot be moved. A new name longer than FS_NAME_INLINE bytes takes blocks
+// of its own: `payer` pays for them, and needs ADD and to be the entry's
+// payer or an ancestor of it. Otherwise `payer` may be null.
 //
 // LISTING: fs.list writes the entries of `path` under `from` into `buf`, from
 // the `start`th on (0 is the first): for each, an FsDirEntry and then its
@@ -492,12 +507,14 @@ struct alignas(16) BlkInterface {
 // most the target handle's, never LINK). The target handle needs LINK. Opening
 // through a link gives at most the link's rights.
 //
-// COSTS: an entry costs its payer a block; a name longer than FS_NAME_INLINE
-// bytes, and a file, a block for each FS_BLOCK_BYTES of it, and about one
-// more per 1024 of those for the lists that keep track of them. A quota
-// costs its parent its limit as well.
+// COSTS: an entry costs its payer FS_ENTRY_COST; a name longer than
+// FS_NAME_INLINE bytes, and a file, a block for each FS_BLOCK_BYTES of it,
+// plus about one more per 1024 blocks for tree index blocks. A quota costs
+// its parent its limit, FS_QUOTA_COST, and a long name's blocks.
 
 constexpr uint64_t FS_BLOCK_BYTES = 4096;  // allocation unit on disk
+constexpr uint64_t FS_ENTRY_COST  = 1024;  // entry quota charge
+constexpr uint64_t FS_QUOTA_COST  = 1024;  // quota record charge
 constexpr size_t   FS_NAME_INLINE = 20;    // a longer name takes blocks
 
 constexpr uint32_t FS_READ   = 1;  // read; list and open inside
@@ -525,7 +542,6 @@ constexpr int64_t FS_NOT_MOUNTED = -12;
 constexpr int64_t FS_NOT_DIR     = -13;  // directory or quota needed
 constexpr int64_t FS_IS_DIR      = -14;  // file needed
 constexpr int64_t FS_BUSY        = -15;  // lock unavailable
-constexpr int64_t FS_IN_USE      = -16;  // a quota that still pays for something
 
 // FsDirEntry and FsStat flags
 constexpr uint32_t FS_ENTRY_DIR    = 2;
@@ -558,11 +574,12 @@ struct alignas(16) FsStat {
 enum : uint32_t {
   FS_CALL_CLOSE, FS_CALL_OPEN, FS_CALL_CREATE, FS_CALL_QUOTA, FS_CALL_READ,
   FS_CALL_WRITE, FS_CALL_LIST, FS_CALL_REMOVE, FS_CALL_MOVE, FS_CALL_FREEZE,
-  FS_CALL_STAT, FS_CALL_LINK, FS_CALLS
+  FS_CALL_STAT, FS_CALL_LINK, FS_CALL_PAY, FS_CALLS
 };
 inline constexpr const char* FS_CALL_NAMES[FS_CALLS] = {
     "fs.close", "fs.open",   "fs.create", "fs.quota",  "fs.read", "fs.write",
-    "fs.list",  "fs.remove", "fs.move",   "fs.freeze", "fs.stat", "fs.link"};
+    "fs.list",  "fs.remove", "fs.move",   "fs.freeze", "fs.stat", "fs.link",
+    "fs.pay"};
 
 struct alignas(16) FsInterface {
   Capability memory_quota;    // in: QuotaVm paying for the two handles

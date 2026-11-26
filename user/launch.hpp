@@ -203,8 +203,6 @@ inline const char* status_name(int64_t status) {
       return "is a directory";
     case init::FS_BUSY:
       return "busy";
-    case init::FS_IN_USE:
-      return "in use";
     default:
       return "unknown status";
   }
@@ -1070,7 +1068,7 @@ inline bool run(const Starter& starter, const char* name, const Pick* picks,
   return finish(starter, s_slot, status);
 }
 
-// --- Linking and resizing
+// --- Linking
 // -----------------------------------------------------------
 
 // `request` of program `name`, from its manifest.
@@ -1172,33 +1170,6 @@ inline int64_t unlink(const Starter& starter, const char* name,
   return status != init::FS_OK ? status
                                : fs(starter, init::FS_CALL_REMOVE,
                                     app_dir.handle, ro_str(request));
-}
-
-// Sets program `name`'s own quota to `bytes`: growing takes from the
-// starter's, shrinking stops at what it has used.
-inline int64_t resize_quota(const Starter& starter, const char* name,
-                            uint64_t bytes) {
-  Scratch program(starter, text_length(name) + 1);
-  if (program.text == nullptr) {
-    return init::FS_NO_MEMORY;
-  }
-  program_name(name, program.text);
-  char id[ID_MAX];
-  if (!find_id(starter, program.text, id)) {
-    return init::FS_NOT_FOUND;
-  }
-  ScopedHandle quota(starter);
-  quota.handle = fs<Capability>(starter, init::FS_CALL_OPEN, starter.disk,
-                                ro_str(id), 0u, starter.vm_quota);
-  int64_t status =
-      status_of(quota.handle);  // made at its first start, not here
-  if (status == init::FS_OK) {
-    ScopedHandle resized(starter);
-    resized.handle = fs<Capability>(starter, init::FS_CALL_QUOTA, starter.disk,
-                                    ro_str(id), bytes, starter.vm_quota);
-    status = status_of(resized.handle);
-  }
-  return status;
 }
 
 }  // namespace signetos::user::launch

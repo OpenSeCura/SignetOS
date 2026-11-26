@@ -719,15 +719,12 @@ extern "C" int64_t compartment_main(Capability arg) {
   // =========================================================================
   // 4. `fs`: the file system
   // =========================================================================
-  // Extra VM for fs's in-memory tables: 128 bytes and a bit per disk block.
+  // Extra VM for fs's free-block bitmap: 1 bit per disk block.
   const uint64_t disk_blocks = blk_if.capacity_sectors / 8;
-  const uint64_t entry_table_bytes =
-      (disk_blocks + 31) / 32 * init::FS_BLOCK_BYTES;
   const uint64_t block_map_bytes = ((disk_blocks + 7) / 8 + vm::PAGE_SIZE - 1) &
                                    ~(vm::PAGE_SIZE - 1);
-  const Started fs =
-      L.start("fs", manifest->fs_img,
-              static_cast<size_t>(entry_table_bytes + block_map_bytes));
+  const Started fs = L.start("fs", manifest->fs_img,
+                             static_cast<size_t>(block_map_bytes));
   // Nobody after `fs` gets its sealing authorities: with one, an image could
   // seal a handle record of its own making -- `/` with every right -- and
   // `fs` would take it. Every image from here on is read off the disk.

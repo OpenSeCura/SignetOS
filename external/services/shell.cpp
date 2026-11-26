@@ -553,15 +553,283 @@ void cmd_df() {
   out_dec("", stat.size / 1024, " KiB (quotas made out of it count as used)\n");
 }
 
+// What `quota` pays for, or ~0 if it cannot be asked.
+uint64_t quota_used(Capability quota) {
+  init::FsStat stat{};
+  return fs(init::FS_CALL_STAT, quota, bounded(&stat)) == init::FS_OK
+             ? stat.used
+             : ~uint64_t{0};
+}
+
+// `quotatest`: disk quota accounting, close-and-drain, fs.pay, ancestor
+// writes, and table growth, checked against the disk quota. Leaves the disk
+// as it was.
+void cmd_quotatest() {
+  if (!fs_available()) {
+    return;
+  }
+  constexpr uint64_t LIMIT = 64 * 1024;
+  constexpr uint64_t BLOCK = init::FS_BLOCK_BYTES;
+  // What a quota costs the quota it is made out of.
+  constexpr uint64_t QUOTA_COST = LIMIT + init::FS_QUOTA_COST;
+  constexpr uint64_t FILE_COST = init::FS_ENTRY_COST + BLOCK;
+  static const char TAKEN[] = "quotatest.taken";
+  static const char LEFT[] = "quotatest.left";
+  const Capability disk = s_roots[ROOT_DISK].handle;
+  const Capability home = s_roots[ROOT_HOME].handle;
+  const Capability no_name = nullptr;
+  uint32_t failed = 0;
+  auto check = [&](bool ok, const char* what) {
+    out(ok ? "[quotatest] ok:   " : "[quotatest] FAIL: ");
+    out(what);
+    out("\n");
+    failed += ok ? 0 : 1;
+  };
+  char text[] = "kept\n";
+  const uint64_t length = sizeof(text) - 1;
+  // A file `name` in /home that `payer` pays for, with a line in it.
+  auto make_file = [&](const char* name, Capability payer, Capability* file) {
+    *file = fs<Capability>(init::FS_CALL_CREATE, home, ro_str(name), payer, 0u,
+                           s_vm_quota);
+    return status_of(*file) == init::FS_OK &&
+           fs(init::FS_CALL_WRITE, *file, region(text, length), init::FS_APPEND,
+              length, payer) == static_cast<int64_t>(length);
+  };
+  fs(init::FS_CALL_REMOVE, home, ro_str(TAKEN));  // any a failed run left
+  fs(init::FS_CALL_REMOVE, home, ro_str(LEFT));
+  const uint64_t before = quota_used(disk);
+
+  // Two temporary quotas out of the disk quota.
+  const Capability temp = fs<Capability>(init::FS_CALL_QUOTA, disk, no_name,
+                                         LIMIT, s_vm_quota);
+  const Capability other = fs<Capability>(init::FS_CALL_QUOTA, disk, no_name,
+                                          LIMIT, s_vm_quota);
+  check(status_of(temp) == init::FS_OK && status_of(other) == init::FS_OK,
+        "fs.quota with no name makes a quota");
+  check(quota_used(disk) == before + 2 * QUOTA_COST,
+        "the disk quota pays the limit and a record for each");
+  const Capability named = fs<Capability>(init::FS_CALL_QUOTA, temp,
+                                          ro_str("part"), BLOCK, s_vm_quota);
+  check(status_of(named) == init::FS_BAD_REQUEST,
+        "no named quota out of a temporary one");
+  if (capability_is_valid(named)) {
+    fs(init::FS_CALL_CLOSE, named);
+  }
+
+  // Two files the first one pays for.
+  ScopedHandle taken;
+  ScopedHandle left;
+  check(make_file(TAKEN, temp, &taken.handle) &&
+            make_file(LEFT, temp, &left.handle),
+        "two files the temporary quota pays for");
+  check(quota_used(temp) == 2 * FILE_COST,
+        "it pays for an entry and a block for each");
+
+  // fs.pay: only a quota above the one that pays.
+  check(fs(init::FS_CALL_PAY, taken.handle, other) == init::FS_PERMISSION,
+        "fs.pay: a quota beside the payer cannot take a file over");
+  check(fs(init::FS_CALL_PAY, taken.handle, disk) == init::FS_OK,
+        "fs.pay: the quota the payer was made out of can");
+  check(quota_used(temp) == FILE_COST &&
+            quota_used(disk) == before + 2 * QUOTA_COST + FILE_COST,
+        "the disk quota pays for it, and the temporary one no longer does");
+  check(fs(init::FS_CALL_PAY, taken.handle, temp) == init::FS_PERMISSION,
+        "fs.pay: a quota below the payer cannot take it back");
+  check(fs(init::FS_CALL_WRITE, taken.handle, region(text, length),
+           init::FS_APPEND, length, temp) == init::FS_PERMISSION,
+        "growing it takes the quota that pays for it now");
+
+  // Closing a temporary quota ends it; what it still pays for is handed up.
+  check(fs(init::FS_CALL_CLOSE, temp) == init::FS_OK &&
+            fs(init::FS_CALL_CLOSE, other) == init::FS_OK,
+        "closing their handles ends them");
+  check(quota_used(temp) == ~uint64_t{0}, "a closed handle is dead");
+  check(quota_used(disk) == before + 2 * FILE_COST,
+        "the disk quota pays for the file left, and has the rest back");
+  check(fs(init::FS_CALL_REMOVE, home, ro_str(TAKEN)) == init::FS_OK &&
+            fs(init::FS_CALL_REMOVE, home, ro_str(LEFT)) == init::FS_OK &&
+            quota_used(disk) == before,
+        "removing the files leaves the disk quota as it was");
+
+  // Handles on one quota share its node, in whichever order they close.
+  static const char PART[] = "quotatest";
+  static const char SHARED[] = "quotatest.shared";
+  fs(init::FS_CALL_REMOVE, home, ro_str(SHARED));  // any a failed run left
+  fs(init::FS_CALL_REMOVE, disk, ro_str(PART));
+  const Capability one = fs<Capability>(init::FS_CALL_QUOTA, disk, ro_str(PART),
+                                        LIMIT, s_vm_quota);
+  const Capability two = fs<Capability>(init::FS_CALL_OPEN, disk, ro_str(PART),
+                                        init::FS_ALL, s_vm_quota);
+  ScopedHandle shared;
+  check(status_of(one) == init::FS_OK && status_of(two) == init::FS_OK &&
+            make_file(SHARED, two, &shared.handle),
+        "a named quota opened twice, and a file it pays for");
+  check(quota_used(one) == FILE_COST && quota_used(two) == FILE_COST,
+        "both handles see what it pays for");
+  check(fs(init::FS_CALL_CLOSE, one) == init::FS_OK &&
+            quota_used(two) == FILE_COST,
+        "closing the first leaves the second with the same sums");
+  const Capability three = fs<Capability>(
+      init::FS_CALL_OPEN, disk, ro_str(PART), init::FS_ALL, s_vm_quota);
+  check(fs(init::FS_CALL_CLOSE, two) == init::FS_OK &&
+            quota_used(three) == FILE_COST,
+        "and a third, opened since, when the second closes");
+  // Removing a non-empty named quota closes it: kills open handles, frees its
+  // name immediately, returns unused headroom to the parent, and reclaims it
+  // once its last file is gone.
+  check(fs(init::FS_CALL_REMOVE, disk, ro_str(PART)) == init::FS_OK &&
+            quota_used(three) == ~uint64_t{0},
+        "removing a non-empty quota closes it and kills handles on it");
+  check(quota_used(disk) == before + FILE_COST + init::FS_QUOTA_COST,
+        "unused headroom returns to the parent immediately");
+  fs(init::FS_CALL_CLOSE, three);
+
+  // Its name is free immediately: a bigger quota with the same name works,
+  // and stale handles on the cleared slot stay dead even when the slot is reused.
+  const Capability bigger = fs<Capability>(
+      init::FS_CALL_QUOTA, disk, ro_str(PART), 2 * LIMIT, s_vm_quota);
+  check(status_of(bigger) == init::FS_OK,
+        "the closed quota's name can be reused right away for a bigger one");
+  check(fs(init::FS_CALL_REMOVE, disk, ro_str(PART)) == init::FS_OK,
+        "removing an empty quota reclaims it immediately");
+  const Capability reused = fs<Capability>(
+      init::FS_CALL_QUOTA, disk, ro_str(PART), LIMIT, s_vm_quota);
+  check(status_of(reused) == init::FS_OK && quota_used(bigger) == ~uint64_t{0},
+        "a stale handle stays dead after its quota slot is reused");
+  fs(init::FS_CALL_REMOVE, disk, ro_str(PART));
+  fs(init::FS_CALL_CLOSE, reused);
+  fs(init::FS_CALL_CLOSE, bigger);
+
+  // Renaming a long-named file to another long name under a full quota needs
+  // no extra quota headroom.
+  static const char LONG_A[] = "quotatest_long_name_first_version";
+  static const char LONG_B[] = "quotatest_long_name_second_version";
+  fs(init::FS_CALL_REMOVE, home, ro_str(LONG_A));
+  fs(init::FS_CALL_REMOVE, home, ro_str(LONG_B));
+  const Capability tight = fs<Capability>(
+      init::FS_CALL_QUOTA, disk, no_name, init::FS_ENTRY_COST + BLOCK, s_vm_quota);
+  ScopedHandle long_f;
+  long_f.handle = fs<Capability>(init::FS_CALL_CREATE, home, ro_str(LONG_A),
+                                 tight, 0u, s_vm_quota);
+  check(status_of(long_f.handle) == init::FS_OK &&
+            quota_used(tight) == init::FS_ENTRY_COST + BLOCK &&
+            fs(init::FS_CALL_MOVE, home, ro_str(LONG_A), home, ro_str(LONG_B),
+               tight) == init::FS_OK &&
+            quota_used(tight) == init::FS_ENTRY_COST + BLOCK,
+        "renaming a long-named file to another long name works at 0 free bytes");
+  fs(init::FS_CALL_REMOVE, home, ro_str(LONG_B));
+  fs(init::FS_CALL_CLOSE, tight);
+
+  // Removing the last file billed to the closed quota reclaims it too.
+  check(fs(init::FS_CALL_REMOVE, home, ro_str(SHARED)) == init::FS_OK &&
+            quota_used(disk) == before,
+        "removing the closed quota's file reclaims it and restores disk");
+
+  // Ancestor fs.write (live child and closed child) and fs.pay without
+  // double-charging when a parent delegated all its space to a child.
+  static const char OUTER[] = "quotatest.outer";
+  static const char INNER[] = "quotatest.inner";
+  static const char GROW[] = "quotatest.grow";
+  fs(init::FS_CALL_REMOVE, home, ro_str(GROW));
+  fs(init::FS_CALL_REMOVE, disk, ro_str(OUTER));
+  const uint64_t INNER_LIM = 2 * FILE_COST;
+  const uint64_t OUTER_LIM = INNER_LIM + init::FS_QUOTA_COST;
+  const Capability outer = fs<Capability>(
+      init::FS_CALL_QUOTA, disk, ro_str(OUTER), OUTER_LIM, s_vm_quota);
+  const Capability inner = fs<Capability>(
+      init::FS_CALL_QUOTA, outer, ro_str(INNER), INNER_LIM, s_vm_quota);
+  ScopedHandle grow;
+  check(status_of(outer) == init::FS_OK && status_of(inner) == init::FS_OK &&
+            quota_used(outer) == OUTER_LIM &&
+            make_file(GROW, inner, &grow.handle),
+        "full outer quota delegates all its space to inner, which creates a file");
+  // Ancestor `outer` extends `grow` while `inner` is live -> charges `inner`.
+  check(fs(init::FS_CALL_WRITE, grow.handle, region(text, length), BLOCK,
+           length, outer) == static_cast<int64_t>(length) &&
+            quota_used(inner) == FILE_COST + BLOCK,
+        "ancestor fs.write on a live child charges the child");
+  // Close `inner` -> unused headroom returns to `outer`, `inner` drains.
+  check(fs(init::FS_CALL_REMOVE, outer, ro_str(INNER)) == init::FS_OK &&
+            quota_used(outer) == FILE_COST + BLOCK + init::FS_QUOTA_COST,
+        "closing inner refunds its unused headroom to outer");
+  fs(init::FS_CALL_CLOSE, inner);
+  // `outer` takes over `grow` with fs.pay -> no double-charging, `inner` reclaimed.
+  check(fs(init::FS_CALL_PAY, grow.handle, outer) == init::FS_OK &&
+            quota_used(outer) == FILE_COST + BLOCK,
+        "fs.pay from a closed child drains without double-charging and reclaims it");
+  // Close `outer` while it still pays for `grow`, then let ancestor `disk`
+  // extend `grow` -> `disk` takes over `grow` and reclaims `outer`.
+  check(fs(init::FS_CALL_REMOVE, disk, ro_str(OUTER)) == init::FS_OK &&
+            quota_used(disk) == before + FILE_COST + BLOCK + init::FS_QUOTA_COST,
+        "closing outer leaves it draining");
+  fs(init::FS_CALL_CLOSE, outer);
+  check(fs(init::FS_CALL_WRITE, grow.handle, region(text, length), 2 * BLOCK,
+           length, disk) == static_cast<int64_t>(length) &&
+            quota_used(disk) == before + FILE_COST + 2 * BLOCK,
+        "ancestor fs.write on a closed quota takes over, extends, and reclaims it");
+  check(fs(init::FS_CALL_REMOVE, home, ro_str(GROW)) == init::FS_OK &&
+            quota_used(disk) == before,
+        "cleaning up leaves disk as it was");
+
+  // More quotas at once than two blocks of the quota table hold: it grows.
+  constexpr uint32_t MANY = 2 * 64 + 6;
+  static Capability many[MANY];
+  uint32_t made = 0;
+  for (; made < MANY; ++made) {
+    many[made] = fs<Capability>(init::FS_CALL_QUOTA, disk, no_name, BLOCK,
+                                s_vm_quota);
+    if (status_of(many[made]) != init::FS_OK) {
+      break;
+    }
+  }
+  check(made == MANY, "more quotas at once than the quota table had room for");
+  check(quota_used(disk) == before + made * (BLOCK + init::FS_QUOTA_COST),
+        "each costs its limit and a record");
+  for (uint32_t i = 0; i < made; ++i) {
+    fs(init::FS_CALL_CLOSE, many[i]);
+    many[i] = nullptr;
+  }
+  check(quota_used(disk) == before,
+        "ending them leaves the disk quota as it was");
+
+  // More files than one entry block holds: the entry table grows, and
+  // removing the directory refunds every entry cleanly.
+  static const char MANY_DIR[] = "quotatest.dir";
+  fs(init::FS_CALL_REMOVE, home, ro_str(MANY_DIR));
+  constexpr uint32_t MANY_FILES = 40;
+  ScopedHandle dir;
+  dir.handle = fs<Capability>(init::FS_CALL_CREATE, home, ro_str(MANY_DIR),
+                              disk, init::FS_CREATE_DIR, s_vm_quota);
+  uint32_t files_made = 0;
+  if (status_of(dir.handle) == init::FS_OK) {
+    char fname[8] = "f00";
+    for (; files_made < MANY_FILES; ++files_made) {
+      fname[1] = static_cast<char>('0' + (files_made / 10));
+      fname[2] = static_cast<char>('0' + (files_made % 10));
+      const Capability fh = fs<Capability>(init::FS_CALL_CREATE, dir.handle,
+                                           ro_str(fname), disk, 0u, s_vm_quota);
+      if (status_of(fh) != init::FS_OK) break;
+      fs(init::FS_CALL_CLOSE, fh);
+    }
+  }
+  check(files_made == MANY_FILES &&
+            quota_used(disk) == before + (1 + MANY_FILES) * init::FS_ENTRY_COST,
+        "entry table grows past one block and charges each entry");
+  check(fs(init::FS_CALL_REMOVE, home, ro_str(MANY_DIR)) == init::FS_OK &&
+            quota_used(disk) == before,
+        "removing the directory refunds every entry");
+  out_dec(failed == 0 ? "[quotatest] PASS, " : "[quotatest] FAILED, ", failed,
+          " checks failed\n");
+}
+
 // --- Programs ------------------------------------------------------------------
 
 // `run <prog> [<request>=<path> ...] [args]` starts /bin/<prog>.bin with
 // launch.hpp and waits for it. Each `<request>=<path>` gives the program that
 // file or directory for this run; `link <prog> <request>=<path>` gives it for
-// good, and `unlink` takes it back; `quota <prog> <bytes>` resizes its own
-// quota. A program can be given only what the shell holds: its roots, its
-// quotas, and the services in `s_services` -- the console, fs.*, seal.* and
-// heap.*.
+// good, and `unlink` takes it back. A program can be given only what the
+// shell holds: its roots, its quotas, and the services in `s_services` --
+// the console, fs.*, seal.* and heap.*.
 // Not `naming.lookup`, `sched`, `uart.read`: nothing it could reach further
 // with.
 bool s_run_ready = false;
@@ -580,15 +848,6 @@ constexpr size_t PICKS_MAX = 8;
 // (a keystroke); callers loop on whatever they are waiting for.
 [[maybe_unused]] void sleep_us(uint64_t us) {  // only `pagetest` uses it
   invoke<int64_t>(s_gate_invoke, s_sched_block, us);
-}
-
-// "65536", "64K" or "4M".
-uint64_t parse_bytes(const char* text) {
-  uint64_t value = 0;
-  for (; *text >= '0' && *text <= '9'; ++text) {
-    value = value * 10 + static_cast<uint64_t>(*text - '0');
-  }
-  return *text == 'K' ? value << 10 : *text == 'M' ? value << 20 : value;
 }
 
 // Whether the word at `text` is `<request>=<path>`.
@@ -707,27 +966,6 @@ void cmd_unlink(char* args) {
   out(" unlinked\n");
 }
 
-void cmd_quota(char* args) {
-  if (!run_available()) {
-    return;
-  }
-  char* size = nullptr;
-  const char* program = first_word(args, &size);
-  if (*program == '\0' || *size < '0' || *size > '9') {
-    out("[shell]    usage: quota <prog> <bytes>, e.g. 64K or 4M\n");
-    return;
-  }
-  const uint64_t bytes = parse_bytes(size);
-  const int64_t status = launch::resize_quota(s_starter, program, bytes);
-  if (status != init::FS_OK) {
-    fs_fail("quota", status);
-    return;
-  }
-  out("[shell]    ");
-  out(program);
-  out_dec("'s quota is now ", bytes / 1024, " KiB\n");
-}
-
 void print_help() {
   out("  help       this text\n"
       "  ls [dir]   list a directory; paths start at /home, /bin, /apps or\n"
@@ -746,9 +984,9 @@ void print_help() {
       "             its links, and each <path> as <request> for this run\n"
       "  link <prog> <request>=<path>  give it <path> as <request> for good\n"
       "  unlink <prog> <request>       take that back\n"
-      "  quota <prog> <bytes>          resize its own quota (64K, 4M)\n"
       "  pagetest [fill <MiB>]  paging self-test\n"
       "  sealtest   compartment-minted sealing self-test (the sealer service)\n"
+      "  quotatest  disk quota self-test\n"
       "  heapstress [N] [shared] [SCALE] [ITER]\n"
       "             N instances of mstress.bin at once, each with its own heap\n"
       "             or all sharing one heap and transfer array (N: 1..8)\n"
@@ -1435,14 +1673,14 @@ bool execute(char* line) {
     cmd_freeze(rest);
   } else if (str_eq(cmd, "df")) {
     cmd_df();
+  } else if (str_eq(cmd, "quotatest")) {
+    cmd_quotatest();
   } else if (str_eq(cmd, "run")) {
     cmd_run(rest);
   } else if (str_eq(cmd, "link")) {
     cmd_link(rest);
   } else if (str_eq(cmd, "unlink")) {
     cmd_unlink(rest);
-  } else if (str_eq(cmd, "quota")) {
-    cmd_quota(rest);
   } else if (str_eq(cmd, "sealtest")) {
     cmd_sealtest();
   } else if (str_eq(cmd, "heapstress")) {

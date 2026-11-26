@@ -440,13 +440,22 @@ service):
 * **Disk quotas:** bound bytes only, and give access to nothing: access is a
   separate handle on a file or directory, whose read, add, change and link
   rights only shrink, down to everything under a directory (`boot/fs.cpp`).
-  Each file is paid for by the quota its creator named, and growing it needs
-  that quota too. Every entry costs a block. Each quota keeps what it pays for
-  in `used` on disk: a charge is written before the change it pays for and a
-  refund after, so a crash can only leave it too high, and nothing is counted
-  at run time.
-  A handle with change on a quota can split it, resize the parts (growing takes
-  from it, shrinking stops at `used`) or remove one that pays for nothing. A handle is a record paid for by the memory quota of
+  Each file is paid for by the quota its creator named, and growing it takes
+  that quota or an ancestor of it. Every entry costs 1 KiB and a quota costs
+  1 KiB plus its limit (covering on-disk table overhead); both live in
+  grow-on-demand tables on disk, with no fixed limit on entries or quotas.
+  Each quota persists `used` on disk; a handle is just a page funded by its
+  opener's memory quota, with a generation check against the on-disk record.
+  A handle with change and add on a quota can split it, and removing a quota
+  closes it and its subtree—freeing its name, invalidating its handles,
+  returning unused headroom to the parent at once, and reclaiming it once
+  everything it paid for is gone or taken over. A live part's limit is fixed
+  when it is made: for more room, close it or make another quota.
+  A part made with no name is temporary: it ends when
+  its handle is closed, and the quota it came out of then pays for what it
+  paid for and has the rest back. A quota can take over paying for a file
+  from a quota made out of it, directly or further down (`fs.pay`): that
+  takes change on the file and add on the quota taking over. A handle is a record paid for by the memory quota of
   whoever opened it; closing it closes every handle opened through it. A link
   names a file or directory with rights; only a handle with link can be linked
   to.

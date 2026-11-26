@@ -15,43 +15,18 @@
 
 """signetfs.py - host-side tool for SignetOS disk images.
 
-The on-disk format is the one `boot/fs.cpp` reads and writes:
+On-disk format (version 3, matching boot/fs.cpp):
+  block 0      header: magic "SIGCAPFS", version 3, total_blocks,
+               entry_tree, entry_blocks, quota_tree, quota_blocks
+  block 1..    data blocks: file data, long names, and two grow-on-demand
+               block trees for entries (128B each, 32/block) and quotas
+               (64B each, 64/block).
 
-  block 0      header: magic "SIGCAPFS", version 2, total_blocks
-  1..          entry table, one 128-byte entry per disk block: flags, parent,
-               payer, generation, size, block_count, tree, the name (length,
-               hash, tree, head[20]), blocks[16]
-  data_start+  data blocks, and the blocks and lists of trees
-
-A file's first 16 blocks are listed in its entry and the rest are a tree
-(`tree`). A name of up to 20 bytes is all in its entry's `head`; a longer one
-is all in a tree of its own, with its first 20 bytes in `head` as well. A
-tree of one block is just that block; a bigger one hangs from lists of 1024
-block numbers, as many levels of them as its block count needs. So neither
-files nor names have a size limit but the disk.
-
-Entry 0 is `/`, entry 1 the root quota. `parent` is the containing directory
-(for a quota, the quota it was made from); `payer` is the quota that pays for
-an entry. Free blocks are not stored; they follow from the entries. For a
-quota, `blocks` holds what it pays for (`used`, a u64); for a link (flag 16),
-the entry it names, that entry's generation, and rights. This tool leaves
-`used` alone: the file system counts it again at mount.
-
+Usage:
   signetfs.py put <image> [--size BYTES] [--dir DIR] [--keep] <file>...
-      Formats `image` if it does not exist or carries no recognisable file
-      system, then adds each file under its basename in directory DIR
-      (default `/`; created, with its parents, if missing), replacing a file
-      of the same name and leaving every other file alone -- so what the
-      system wrote on earlier boots survives a rebuild. --keep does not
-      replace existing files.
   signetfs.py ls <image>
   signetfs.py format <image> [--size BYTES]
   signetfs.py swap <image> --size BYTES
-      Gives `image` a swap region of BYTES (0: none) after its file system,
-      and a last sector describing it -- magic "SIGNSWAP", version, sector
-      size, first sector, sectors -- which `blk` reads (user/abi.hpp,
-      SwapTrailer): the kernel pages memory out there. The region is sparse,
-      and whatever it held before is dropped.
 """
 
 import argparse
@@ -60,48 +35,40 @@ import struct
 import sys
 
 BLOCK = 4096
+ENTRY_COST = 1024
+QUOTA_COST = 1024
 MAGIC = 0x5349474341504653  # "SIGCAPFS"
-VERSION = 2
+VERSION = 3
+DATA_START = 1
 DIRECT_BLOCKS = 16
-NAME_HEAD = 20  # bytes of a name kept in its entry (FS_NAME_INLINE)
-FANOUT = BLOCK // 4  # block numbers per list block
-IN_USE, DIR, QUOTA = 1, 2, 4
-NO_ENTRY = 0xFFFFFFFF  # no entry
-ROOT_DIR, ROOT_QUOTA = 0, 1
+NAME_HEAD = 20
+FANOUT = BLOCK // 4
+IN_USE, DIR = 1, 2
+NO_ENTRY = 0xFFFFFFFF
+ROOT_DIR = 0
+ROOT_QUOTA = 0
 
-# struct DiskHeader: u64 magic, version, total_blocks.
-DISK_HEADER = struct.Struct("<QQQ")
-# struct Entry: u32 flags, parent, payer, generation; u64 size; u32
-# block_count, tree; struct Name { u32 length, hash, tree; char head[20]; };
-# u32 blocks[16].
+DISK_HEADER = struct.Struct("<QQQQQQQ")
 ENTRY = struct.Struct("<IIIIQIIIII%ds16I" % NAME_HEAD)
 assert ENTRY.size == 128
 ENTRIES_PER_BLOCK = BLOCK // ENTRY.size
+QUOTA_RECORD = struct.Struct("<IIQIII%dsQ2I" % NAME_HEAD)
+assert QUOTA_RECORD.size == 64
+QUOTAS_PER_BLOCK = BLOCK // QUOTA_RECORD.size
 LIST = struct.Struct("<%dI" % FANOUT)
 
-# The last sector of an image with a swap region: u64 magic; u32 version,
-# sector_bytes; u64 base_sector, sectors (user/abi.hpp, SwapTrailer).
 SECTOR = 512
 SWAP_MAGIC = 0x5349474E53574150  # "SIGNSWAP"
 SWAP_VERSION = 1
 SWAP_TRAILER = struct.Struct("<QIIQQ")
 
 
-def geometry(total_blocks):
-    """(entry_count, data_start): one entry per block, table from block 1."""
-    entry_count = -(-total_blocks // ENTRIES_PER_BLOCK) * ENTRIES_PER_BLOCK
-    return entry_count, 1 + entry_count // ENTRIES_PER_BLOCK
-
-
 def name_ok(name):
-    """The rule `fs.cpp` applies to one path component: one or more
-    printable non-blank bytes, no '/', and neither "." nor ".."."""
     return (len(name) > 0 and b"/" not in name and
             all(0x20 < c <= 0x7E for c in name) and name not in (b".", b".."))
 
 
 def name_hash(name):
-    """FNV-1a, as `fs.cpp` hashes a name."""
     h = 2166136261
     for c in name:
         h = ((h ^ c) * 16777619) & 0xFFFFFFFF
@@ -109,12 +76,10 @@ def name_hash(name):
 
 
 def name_blocks(length):
-    """Blocks of a name of `length` bytes; none if it fits in its entry."""
     return 0 if length <= NAME_HEAD else -(-length // BLOCK)
 
 
 def levels(count):
-    """Levels of lists in a tree of `count` blocks."""
     depth, span = 0, 1
     while span < count:
         depth, span = depth + 1, span * FANOUT
@@ -128,12 +93,10 @@ class Entry:
          self.block_count, self.tree, self.name_length, _hash,
          self.name_tree, head) = fields[:11]
         self.blocks = list(fields[11:])
-        # The whole name; a long one is read in by Disk.
         self.name = head[:min(self.name_length, NAME_HEAD)]
 
     in_use = property(lambda self: self.flags & IN_USE != 0)
     is_dir = property(lambda self: self.flags & DIR != 0)
-    is_quota = property(lambda self: self.flags & QUOTA != 0)
 
     def pack(self):
         return ENTRY.pack(self.flags, self.parent, self.payer,
@@ -144,34 +107,67 @@ class Entry:
                           *self.blocks)
 
 
-class Disk:
-    """One image file; metadata is read on open and written back by save()."""
+class Quota:
+    def __init__(self, raw=None):
+        fields = QUOTA_RECORD.unpack(raw or bytes(QUOTA_RECORD.size))
+        (self.flags, self.parent, self.limit, self.name_length, _hash,
+         self.name_tree, head, self.used, self.generation) = fields[:9]
+        self.name = head[:min(self.name_length, NAME_HEAD)]
 
+    in_use = property(lambda self: self.flags & IN_USE != 0)
+
+    def pack(self):
+        return QUOTA_RECORD.pack(self.flags, self.parent, self.limit,
+                                 len(self.name), name_hash(self.name),
+                                 self.name_tree,
+                                 self.name[:NAME_HEAD].ljust(NAME_HEAD, b"\0"),
+                                 self.used, self.generation, 0)
+
+
+class Disk:
     def __init__(self, f):
         self.f = f
         f.seek(0)
         header = f.read(BLOCK)
         if len(header) < DISK_HEADER.size:
             raise ValueError("no header")
-        magic, version, total_blocks = DISK_HEADER.unpack_from(header)
+        (magic, version, total_blocks, entry_tree, entry_blocks,
+         quota_tree, quota_blocks) = DISK_HEADER.unpack_from(header)
         f.seek(0, os.SEEK_END)
         capacity_blocks = f.tell() // BLOCK
-        entry_count, data_start = geometry(total_blocks)
         if (magic != MAGIC or version != VERSION or
-                not data_start < total_blocks <= capacity_blocks):
+                not 4 <= total_blocks <= capacity_blocks or
+                entry_blocks < 1 or quota_blocks < 1 or
+                not DATA_START <= entry_tree < total_blocks or
+                not DATA_START <= quota_tree < total_blocks):
             raise ValueError("not a SignetFS image")
-        self.total_blocks, self.data_start = total_blocks, data_start
-        table = b"".join(self.read_block(1 + k)
-                         for k in range(entry_count // ENTRIES_PER_BLOCK))
-        self.entries = [Entry(table[i * ENTRY.size:(i + 1) * ENTRY.size])
-                        for i in range(entry_count)]
-        self.blocks_in_use = set(range(data_start))
+        self.total_blocks = total_blocks
+        self.entry_tree, self.quota_tree = entry_tree, quota_tree
+        self.entry_blocks, self.entry_lists = self.tree_blocks(entry_tree,
+                                                               entry_blocks)
+        self.quota_blocks, self.quota_lists = self.tree_blocks(quota_tree,
+                                                               quota_blocks)
+        self.entry_tree_dirty = False
+        etable = b"".join(self.read_block(b) for b in self.entry_blocks)
+        self.entries = [Entry(etable[i * ENTRY.size:(i + 1) * ENTRY.size])
+                        for i in range(len(self.entry_blocks) * ENTRIES_PER_BLOCK)]
+        qtable = b"".join(self.read_block(b) for b in self.quota_blocks)
+        self.quotas = [
+            Quota(qtable[i * QUOTA_RECORD.size:(i + 1) * QUOTA_RECORD.size])
+            for i in range(len(self.quota_blocks) * QUOTAS_PER_BLOCK)]
+        self.blocks_in_use = (
+            {0} | set(self.entry_blocks) | set(self.entry_lists) |
+            set(self.quota_blocks) | set(self.quota_lists))
+        for item in self.quotas + self.entries:
+            if item.in_use and item.name_length > NAME_HEAD:
+                data, _ = self.tree_blocks(item.name_tree,
+                                           name_blocks(item.name_length))
+                item.name = b"".join(self.read_block(b) for b in data)[
+                    :item.name_length]
+        for quota in self.quotas:
+            if quota.in_use:
+                self.blocks_in_use.update(self.name_blocks_of(quota))
         for entry in self.entries:
-            if entry.in_use and entry.name_length > NAME_HEAD:
-                data, _ = self.tree_blocks(entry.name_tree,
-                                           name_blocks(entry.name_length))
-                entry.name = b"".join(self.read_block(b) for b in data)[
-                    :entry.name_length]
             if entry.in_use:
                 self.blocks_in_use.update(self.blocks_of(entry))
 
@@ -185,7 +181,6 @@ class Disk:
         self.f.write(data.ljust(BLOCK, b"\0"))
 
     def tree_blocks(self, root, count):
-        """(blocks, lists) of the tree `root` of `count` blocks."""
         if count == 0:
             return [], []
         nodes, lists = [root], []
@@ -198,8 +193,6 @@ class Disk:
         return nodes, lists
 
     def make_tree(self, blocks):
-        """The root of a new tree of `blocks`, its lists allocated and
-        written: the tree `fs.cpp` builds by adding them one at a time."""
         nodes = list(blocks)
         while len(nodes) > 1:
             lists = self.alloc_blocks(-(-len(nodes) // FANOUT))
@@ -210,21 +203,22 @@ class Disk:
             nodes = lists
         return nodes[0] if nodes else 0
 
+    def name_blocks_of(self, item):
+        if item.name_length <= NAME_HEAD:
+            return []
+        data, lists = self.tree_blocks(item.name_tree,
+                                       name_blocks(item.name_length))
+        return data + lists
+
     def blocks_of(self, entry):
-        """Every block `entry` holds: a file's, its lists, and its name's."""
         held = entry.blocks[:min(entry.block_count, DIRECT_BLOCKS)]
         if entry.block_count > DIRECT_BLOCKS:
             data, lists = self.tree_blocks(entry.tree,
                                            entry.block_count - DIRECT_BLOCKS)
             held = held + data + lists
-        if entry.name_length > NAME_HEAD:
-            data, lists = self.tree_blocks(entry.name_tree,
-                                           name_blocks(entry.name_length))
-            held = held + data + lists
-        return held
+        return held + self.name_blocks_of(entry)
 
     def find(self, parent, name):
-        """The number of entry `name` of directory `parent`, or -1."""
         for i, entry in enumerate(self.entries):
             if entry.in_use and entry.parent == parent and entry.name == name:
                 return i
@@ -232,16 +226,22 @@ class Disk:
 
     def children(self, parent):
         return [i for i, entry in enumerate(self.entries)
-                if entry.in_use and entry.parent == parent and i > ROOT_QUOTA]
+                if entry.in_use and entry.parent == parent and i > ROOT_DIR]
 
     def unused_entry(self):
         for i, entry in enumerate(self.entries):
-            if i > ROOT_QUOTA and not entry.in_use:
+            if i > ROOT_DIR and not entry.in_use:
                 return i
-        raise ValueError("entry table full")
+        # Grow entry table by one block.
+        slot = len(self.entries)
+        block = self.alloc_blocks(1)[0]
+        self.write_block(block, bytes(BLOCK))
+        self.entry_blocks.append(block)
+        self.entries.extend(Entry() for _ in range(ENTRIES_PER_BLOCK))
+        self.entry_tree_dirty = True
+        return slot
 
     def new_entry(self, flags, parent, name, payer=ROOT_QUOTA, size=0):
-        """A new entry, its name's blocks (for a long one) written."""
         entry = Entry()
         entry.flags, entry.parent, entry.name = IN_USE | flags, parent, name
         entry.payer, entry.size = payer, size
@@ -254,8 +254,6 @@ class Disk:
         return entry
 
     def mkdir_p(self, path):
-        """The entry number of directory `path` (ROOT_DIR for `/`), creating
-        any component that does not exist yet."""
         parent = ROOT_DIR
         for comp in path.strip(b"/").split(b"/") if path.strip(b"/") else []:
             if not name_ok(comp):
@@ -275,7 +273,7 @@ class Disk:
 
     def alloc_blocks(self, count):
         blocks = []
-        for block in range(self.data_start, self.total_blocks):
+        for block in range(DATA_START, self.total_blocks):
             if len(blocks) == count:
                 break
             if block not in self.blocks_in_use:
@@ -286,8 +284,6 @@ class Disk:
         return blocks
 
     def put(self, parent, name, data):
-        """Writes `data` as file `name` of directory `parent`, replacing a
-        file of that name."""
         if not name_ok(name):
             raise ValueError("bad file name %r" % name)
         old = self.find(parent, name)
@@ -308,39 +304,68 @@ class Disk:
         self.entries[slot] = entry
 
     def save(self):
-        for k in range(len(self.entries) // ENTRIES_PER_BLOCK):
+        if self.entry_tree_dirty:
+            self.blocks_in_use.difference_update(self.entry_lists)
+            self.entry_tree = self.make_tree(self.entry_blocks)
+            _, self.entry_lists = self.tree_blocks(self.entry_tree,
+                                                   len(self.entry_blocks))
+            self.write_block(0, DISK_HEADER.pack(
+                MAGIC, VERSION, self.total_blocks, self.entry_tree,
+                len(self.entry_blocks), self.quota_tree,
+                len(self.quota_blocks)))
+            self.entry_tree_dirty = False
+        table_blocks = (len(self.entry_blocks) + len(self.entry_lists) +
+                        len(self.quota_blocks) + len(self.quota_lists))
+        self.quotas[ROOT_QUOTA].limit = (
+            self.total_blocks - DATA_START - table_blocks) * BLOCK
+        for qid, quota in enumerate(self.quotas):
+            if not quota.in_use:
+                continue
+            used = 0
+            for idx, entry in enumerate(self.entries):
+                if idx > ROOT_DIR and entry.in_use and entry.payer == qid:
+                    used += ENTRY_COST + BLOCK * len(self.blocks_of(entry))
+            for cid, child in enumerate(self.quotas):
+                if cid > ROOT_QUOTA and child.in_use and child.parent == qid:
+                    used += (child.limit + QUOTA_COST +
+                             BLOCK * len(self.name_blocks_of(child)))
+            quota.used = used
+        for k, block in enumerate(self.quota_blocks):
+            chunk = self.quotas[k * QUOTAS_PER_BLOCK:(k + 1) * QUOTAS_PER_BLOCK]
+            self.write_block(block, b"".join(q.pack() for q in chunk))
+        for k, block in enumerate(self.entry_blocks):
             chunk = self.entries[k * ENTRIES_PER_BLOCK:(k + 1) * ENTRIES_PER_BLOCK]
-            self.write_block(1 + k, b"".join(entry.pack() for entry in chunk))
+            self.write_block(block, b"".join(e.pack() for e in chunk))
         self.f.flush()
 
 
 def format_image(path, size):
-    """A blank file system over the whole image (created or truncated)."""
     total_blocks = size // BLOCK
-    entry_count, data_start = geometry(total_blocks)
-    if total_blocks <= data_start:
+    if total_blocks < 4:
         raise ValueError("image too small")
-    table = [Entry() for _ in range(entry_count)]
-    for i, flags, payer in ((ROOT_DIR, DIR, ROOT_QUOTA),
-                            (ROOT_QUOTA, QUOTA, NO_ENTRY)):
-        table[i].flags, table[i].parent, table[i].payer = (
-            IN_USE | flags, NO_ENTRY, payer)
-    table[ROOT_QUOTA].size = (total_blocks - data_start) * BLOCK
+    entries = [Entry() for _ in range(ENTRIES_PER_BLOCK)]
+    entries[ROOT_DIR].flags = IN_USE | DIR
+    entries[ROOT_DIR].parent = NO_ENTRY
+    entries[ROOT_DIR].payer = ROOT_QUOTA
+    quotas = [Quota() for _ in range(QUOTAS_PER_BLOCK)]
+    quotas[ROOT_QUOTA].flags = IN_USE
+    quotas[ROOT_QUOTA].parent = NO_ENTRY
+    quotas[ROOT_QUOTA].limit = (total_blocks - DATA_START - 2) * BLOCK
+    quotas[ROOT_QUOTA].used = 0
     with open(path, "wb") as f:
         f.truncate(size)
-        f.write(DISK_HEADER.pack(MAGIC, VERSION, total_blocks))
-        f.seek(BLOCK)
-        f.write(b"".join(entry.pack() for entry in table))
+        f.write(DISK_HEADER.pack(MAGIC, VERSION, total_blocks, 1, 1, 2, 1))
+        f.seek(1 * BLOCK)
+        f.write(b"".join(e.pack() for e in entries))
+        f.seek(2 * BLOCK)
+        f.write(b"".join(q.pack() for q in quotas))
 
 
 def set_swap(path, size):
-    """Gives the image at `path` a swap region of `size` bytes, in whole
-    pages, between its file system and a last sector describing it; for 0,
-    none. The file system is left as it is."""
     with open(path, "r+b") as f:
         fs_bytes = Disk(f).total_blocks * BLOCK
         size -= size % BLOCK
-        f.truncate(fs_bytes)  # any old region, and its sector, go
+        f.truncate(fs_bytes)
         if size > 0:
             f.truncate(fs_bytes + size + SECTOR)
             f.seek(fs_bytes + size)
@@ -356,7 +381,6 @@ def parse_size(text):
 
 
 def open_or_format(path, size):
-    """A Disk over `path`, formatted first unless it already carries one."""
     if os.path.exists(path):
         try:
             f = open(path, "r+b")
@@ -368,29 +392,36 @@ def open_or_format(path, size):
     return Disk(open(path, "r+b"))
 
 
+def print_quotas(disk, parent=ROOT_QUOTA, prefix=b"", seen=None):
+    seen = set() if seen is None else seen
+    for i, quota in enumerate(disk.quotas):
+        if (i == ROOT_QUOTA or not quota.in_use or quota.parent != parent
+                or i in seen):
+            continue
+        seen.add(i)
+        path = prefix + (quota.name or b"(temporary)")
+        print("%-31s %7d bytes" % ((b"quota:" + path).decode(), quota.limit))
+        print_quotas(disk, i, path + b"/", seen)
+
+
 def print_tree(disk, parent=ROOT_DIR, prefix=b"", seen=None):
-    """Lists every entry under `parent`, one full path per line, directories
-    first and with a trailing '/'; quotas prefixed `quota:`."""
     seen = set() if seen is None else seen
     items = sorted(disk.children(parent),
                    key=lambda i: (not disk.entries[i].is_dir, disk.entries[i].name))
     for i in items:
-        if i in seen:  # a cycle on a damaged image; fs.cpp drops these on mount
+        if i in seen:
             continue
         seen.add(i)
         entry = disk.entries[i]
         path = prefix + entry.name
-        if entry.is_quota:
-            print("%-31s %7d bytes" % ((b"quota:" + path).decode(), entry.size))
-            print_tree(disk, i, path + b"/", seen)
-        elif entry.is_dir:
+        if entry.is_dir:
             print("%-31s %7s" % ((path + b"/").decode(), "dir"))
             print_tree(disk, i, path + b"/", seen)
         else:
             print("%-31s %7d bytes %4d block(s)" %
                   (path.decode(), entry.size, entry.block_count))
     if parent == ROOT_DIR:
-        print_tree(disk, ROOT_QUOTA, b"", seen)
+        print_quotas(disk)
 
 
 def main(argv):
@@ -398,13 +429,9 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("put", help="add or replace files")
     p.add_argument("image")
-    p.add_argument("--size", default="32M",
-                   help="image size when formatting (default 32M)")
-    p.add_argument("--dir", default="",
-                   help="directory to put the files in (default /; created "
-                        "if missing)")
-    p.add_argument("--keep", action="store_true",
-                   help="leave a file that is there already as it is")
+    p.add_argument("--size", default="32M")
+    p.add_argument("--dir", default="")
+    p.add_argument("--keep", action="store_true")
     p.add_argument("files", nargs="+")
     p = sub.add_parser("ls", help="list files and quotas")
     p.add_argument("image")
@@ -413,7 +440,7 @@ def main(argv):
     p.add_argument("--size", default="32M")
     p = sub.add_parser("swap", help="give the image a swap region")
     p.add_argument("image")
-    p.add_argument("--size", required=True, help="bytes of swap; 0 for none")
+    p.add_argument("--size", required=True)
     args = ap.parse_args(argv)
 
     if args.cmd == "swap":
@@ -422,14 +449,12 @@ def main(argv):
         print("%s: %s" % (args.image, "%d KiB of swap" % (size // 1024)
                           if size >= BLOCK else "no swap"))
         return 0
-
     if args.cmd == "format":
         format_image(args.image, parse_size(args.size))
         return 0
     if args.cmd == "ls":
         with open(args.image, "rb") as f:
-            disk = Disk(f)
-            print_tree(disk)
+            print_tree(Disk(f))
         return 0
     disk = open_or_format(args.image, parse_size(args.size))
     directory = args.dir.strip("/")
