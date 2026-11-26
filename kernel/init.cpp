@@ -132,7 +132,7 @@ Status launch(Capability system_quota, Capability thread_quota,
   init_seeds[idx++] = thread_quota;
   // The authorities of the user-managed OTypes, for `init` to hand to their
   // managers: the scheduler, the file system (its three), the `sealer`
-  // (its two), and the `heap` service (its two).
+  // (its two), the `heap` service (its two), and the `net` service (its three).
   init_seeds[idx++] = sealing::authority_for(OType::QuotaSched);
   init_seeds[idx++] = sealing::authority_for(OType::FsFile);
   init_seeds[idx++] = sealing::authority_for(OType::FsDir);
@@ -141,6 +141,9 @@ Status launch(Capability system_quota, Capability thread_quota,
   init_seeds[idx++] = sealing::authority_for(OType::SealedObject);
   init_seeds[idx++] = sealing::authority_for(OType::QuotaHeap);
   init_seeds[idx++] = sealing::authority_for(OType::HeapAllocation);
+  init_seeds[idx++] = sealing::authority_for(OType::NetQuota);
+  init_seeds[idx++] = sealing::authority_for(OType::NetReach);
+  init_seeds[idx++] = sealing::authority_for(OType::NetSocket);
 
   // Check the init seed table: these kernel-minted authorities
   // are written straight into `init`'s capability table.

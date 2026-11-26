@@ -100,6 +100,13 @@ constexpr size_t MANIFEST_NAME_BYTES = 96;  // ManifestEntry::name, NUL included
 //   QUOTA_THREAD  amount = bytes of thread memory, as an ADMIN QuotaThreadMem
 //   ROOT          count = ROOT_*: one of the system's root quotas
 //   OTYPE         count = OType: hardware sealing authority for a service OType
+//   NET_REACH     a `NetReach` access handle: perms = NET_RIGHT_* rights,
+//                 name = reach spec (user/netspec.hpp; "" or "any" for any),
+//                 narrowed to what the launcher holds
+//   QUOTA_NET     a `NetQuota` budget handle (no access rights): perms =
+//                 NET_RIGHT_PAY [| NET_RIGHT_DERIVE], amount = tx_bytes,
+//                 param = rx_bytes, count = sockets (all 0: launcher's whole
+//                 quota, init only)
 // The last five are the system's own: no launcher but `init` can meet them.
 // (Kinds 7 and 8, interrupt and exception authorities, are retired: the two
 // interrupt handlers are installed by `init` itself, trap.hpp.)
@@ -115,6 +122,8 @@ constexpr uint32_t MANIFEST_OTYPE        = 11;
 constexpr uint32_t MANIFEST_QUOTA_VM     = 12;
 constexpr uint32_t MANIFEST_QUOTA_SCHED  = 13;
 constexpr uint32_t MANIFEST_QUOTA_DISK   = 14;
+constexpr uint32_t MANIFEST_NET_REACH    = 15;
+constexpr uint32_t MANIFEST_QUOTA_NET    = 16;
 
 constexpr uint32_t MANIFEST_REQUIRED = 1;  // flags: do not start me without it
 constexpr uint32_t MANIFEST_OWN = 2;       // flags: DIR, QUOTA_DISK: my own
@@ -210,6 +219,11 @@ inline bool manifest_is_fs(uint32_t kind) {
          kind == MANIFEST_QUOTA_DISK;
 }
 
+// True for the kinds met with a net handle.
+inline bool manifest_is_net(uint32_t kind) {
+  return kind == MANIFEST_NET_REACH || kind == MANIFEST_QUOTA_NET;
+}
+
 // For a launcher's console: what kind of thing an entry asks for.
 inline const char* manifest_kind_name(uint32_t kind) {
   switch (kind) {
@@ -225,6 +239,8 @@ inline const char* manifest_kind_name(uint32_t kind) {
     case MANIFEST_QUOTA_SCHED: return "cpu bandwidth";
     case MANIFEST_ROOT: return "root quota";
     case MANIFEST_OTYPE: return "otype";
+    case MANIFEST_NET_REACH: return "net reach";
+    case MANIFEST_QUOTA_NET: return "net quota";
     default: return "unknown";
   }
 }
@@ -293,6 +309,11 @@ inline const char* manifest_syscall_name(uint32_t id) {
 #define M_OTYPE(X, slot, otype)                                              \
   X(slot, ::signetos::init::MANIFEST_OTYPE, ::signetos::init::MANIFEST_REQUIRED, \
     0, static_cast<uint32_t>(otype), 0, 0, "")
+#define M_NET_REACH(X, slot, flags, rights, reach)                           \
+  X(slot, ::signetos::init::MANIFEST_NET_REACH, flags, rights, 0, 0, 0, reach)
+#define M_QUOTA_NET(X, slot, flags, rights, tx_bytes, rx_bytes, sockets)     \
+  X(slot, ::signetos::init::MANIFEST_QUOTA_NET, flags, rights, sockets,      \
+    tx_bytes, rx_bytes, "")
 
 #define SIGNETOS_MANIFEST_INDEX_(slot, kind, flags, perms, count, amount,    \
                                  param, name)                                \

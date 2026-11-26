@@ -198,7 +198,7 @@ BOOT_OBJS  = $(patsubst %.cpp,%.o,$(BOOT_SRCS))
 BOOT_ELFS  = $(patsubst %,boot/%.elf,$(BOOT_COMPS))
 BOOT_BINS  = $(patsubst %,boot/%.bin,$(BOOT_COMPS))
 
-EXT_SERVICES     = naming sealer heap sched sweeper shell
+EXT_SERVICES     = naming sealer heap sched sweeper nic net http shell
 EXT_SERVICE_SRCS = $(patsubst %,external/services/%.cpp,$(EXT_SERVICES))
 EXT_SERVICE_OBJS = $(patsubst %.cpp,%.o,$(EXT_SERVICE_SRCS))
 EXT_SERVICE_ELFS = $(patsubst %,external/services/%.elf,$(EXT_SERVICES))
@@ -210,7 +210,7 @@ EXT_SERVICE_BINS = $(patsubst %,external/services/%.bin,$(EXT_SERVICES))
 HEAP_INCLUDES = -Ithird_party/cheriot_allocator -Iuser/heap
 external/services/heap.o: CXXFLAGS += $(HEAP_INCLUDES)
 
-EXT_APPS     = hello logo fault sealtest mstress
+EXT_APPS     = hello logo fault sealtest mstress udp tcp httpd agent
 EXT_APP_SRCS = $(patsubst %,external/apps/%.cpp,$(EXT_APPS))
 EXT_APP_OBJS = $(patsubst %.cpp,%.o,$(EXT_APP_SRCS))
 EXT_APP_ELFS = $(patsubst %,external/apps/%.elf,$(EXT_APPS))
@@ -246,6 +246,13 @@ SIGNETFS   = python3 tools/signetfs.py
 QEMU_DISK  = -global virtio-mmio.force-legacy=false \
              -drive file=$(DISK_IMG),if=none,format=raw,id=hd0,file.locking=off \
              -device virtio-blk-device,drive=hd0,bus=virtio-mmio-bus.0
+
+# Virtio-net device on QEMU's user-mode network (guest 10.0.2.15, host 10.0.2.2)
+# with UDP 5556->5555 (`run udp.bin listen`) and TCP 8081->8080 (`run httpd.bin`).
+# Set QEMU_NET= to boot without a NIC.
+NET_HOSTFWD ?= ,hostfwd=udp::5556-:5555,hostfwd=tcp::8081-:8080
+QEMU_NET   ?= -netdev user,id=n0$(NET_HOSTFWD) \
+              -device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1
 
 ASM_SRCS = kernel/boot.S \
            kernel/early_trap.S \
@@ -350,7 +357,7 @@ MEM ?= 2G
 # Combine with TRACE_SWITCH=1 to watch the scheduler at the `SignetOS>` prompt.
 term: signetos.elf $(DISK_IMG)
 	$(QEMU) -bios none -machine virt -smp $(SMP) -m $(MEM) -cpu $(QEMU_CPU) \
-	  $(QEMU_DISK) \
+	  $(QEMU_DISK) $(QEMU_NET) \
 	  -kernel signetos.elf -nographic -serial mon:stdio
 
 clean:

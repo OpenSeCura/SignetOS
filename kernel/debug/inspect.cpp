@@ -121,7 +121,8 @@ void assert_user_capability(Capability cap, const char* site) {
   //    memory/execute/ASR permission, and cover only one of the user-managed
   //    OTypes -- `QuotaHeap`, `QuotaSched`, `FsFile`, `TypeKey`,
   //    `SealedObject` -- or
-  //    OTypes above `OType::Trap`. Never one the kernel authenticates
+  //    OTypes above `OType::Trap` (`FsQuota`, `FsDir`, `HeapAllocation`,
+  //    `NetQuota`, `NetReach`, `NetSocket`). Never one the kernel authenticates
   //    its own objects with.
   if ((perms & (perms::Seal | perms::Unseal)) != 0) {
     constexpr uint64_t kFirstUserOType = static_cast<uint64_t>(OType::Trap) + 1;

@@ -52,7 +52,7 @@ SIGNETOS_MANIFEST(NAMING_MANIFEST, 128 * 1024)
 constexpr size_t SLOT_PUBLISH_ENTRY = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 0;
 constexpr size_t SLOT_LOOKUP_ENTRY  = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 1;
 
-constexpr size_t MAX_ENTRIES = 64;
+constexpr size_t MAX_ENTRIES = 128;
 
 struct alignas(16) Entry {
   char name[init::NAME_MAX];

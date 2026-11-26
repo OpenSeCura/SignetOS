@@ -90,6 +90,7 @@ uint64_t s_ticks_per_us = 10;  // `time` ticks per us (/cpus timebase-frequency)
   M_SYSCALL(X, SYS_REVOKE_QUERY, revoke_query)                                 \
   M_SYSCALL(X, SYS_REVOKE_START, revoke_start)                                 \
   M_SERVICE_OPT(X, SWEEPER_STOP, "sweeper.stop")                               \
+  M_SERVICE_OPT(X, NET_STOP, "net.stop")                                       \
   SHELL_PAGING_MANIFEST(X)                                                     \
   M_SERVICE(X, UART_SENTRY, "uart")                                            \
   M_SERVICE_OPT(X, UART_READ, "uart.read")                                     \
@@ -100,7 +101,9 @@ uint64_t s_ticks_per_us = 10;  // `time` ticks per us (/cpus timebase-frequency)
   M_DIR(X, BIN, 0, ::signetos::init::FS_READ | ::signetos::init::FS_LINK,      \
         "bin")                                                                 \
   M_DIR(X, APPS, 0, ::signetos::init::FS_ALL | ::signetos::init::FS_LINK,      \
-        "apps")
+        "apps")                                                                \
+  M_NET_REACH(X, NET_REACH, 0, ::signetos::init::NET_RIGHT_REACH_ALL, "any")   \
+  M_QUOTA_NET(X, NET_QUOTA, 0, ::signetos::init::NET_RIGHT_QUOTA_ALL, 0, 0, 0)
 // 1 GiB of address space: the shell's own image and tables, its programs'
 // scheduler nodes, and -- `run <file>` -- the buffer a program is read into
 // plus the VM sub-quota its compartment lives on while it runs. A program's
@@ -191,6 +194,17 @@ Capability s_seal_unseal = nullptr;
 // for programs that ask for `heap.*`, and for `heapstress shared`. Null if
 // the service did not come up; programs that require them are not started.
 Capability s_heap_calls[init::HEAP_CALLS];
+
+// The network service: separate reach (access) and quota (budget) handles.
+Capability s_net[init::NET_CALLS];
+Capability s_net_reach = nullptr;
+Capability s_net_quota = nullptr;
+bool s_net_ready = false;
+
+// The HTTP policy service (`http.*`), built on `net` and `sealer`.
+Capability s_http[init::HTTP_CALLS];
+bool s_http_ready = false;
+bool s_run_ready = false;
 
 // Buffers that cross into `fs` live here rather than on the (narrowed) stack:
 // a chunk of a file for `cat`, a page of a directory for `ls`.
@@ -822,6 +836,625 @@ void cmd_quotatest() {
           " checks failed\n");
 }
 
+// --- Network: clients of net.* -----------------------------------------------
+
+template <typename R = int64_t, typename... A>
+R net_call(uint32_t call, A... args) {
+  return invoke<R>(s_gate_invoke, s_net[call], args...);
+}
+
+struct ScopedNetHandle {
+  Capability handle = nullptr;
+  ~ScopedNetHandle() {
+    if (capability_is_valid(handle)) {
+      net_call(init::NET_CALL_CLOSE, handle);
+    }
+  }
+};
+
+void cmd_net() {
+  if (!s_net_ready) {
+    out("[shell]    no network service\n");
+    return;
+  }
+  init::NetStat rstat{}, qstat{};
+  if (net_call(init::NET_CALL_STAT, s_net_reach, bounded(&rstat)) != init::NET_OK ||
+      net_call(init::NET_CALL_STAT, s_net_quota, bounded(&qstat)) != init::NET_OK) {
+    out("[shell]    net: stat failed\n");
+    return;
+  }
+  char reach_str[init::NET_REACH_STR_MAX];
+  init::format_reach(rstat.reach, reach_str);
+  out("[shell]    net reach: ");
+  out(reach_str);
+  out_dec("\n[shell]    net quota: tx ", qstat.tx_used, " / ");
+  out_dec("", qstat.tx_limit, " B, rx ");
+  out_dec("", qstat.rx_used, " / ");
+  out_dec("", qstat.rx_limit, " B, sockets ");
+  out_dec("", qstat.sock_used, " / ");
+  out_dec("", qstat.sock_limit, "\n");
+}
+
+void cmd_nettest() {
+  if (!s_net_ready) {
+    out("[nettest]  no network service\n");
+    return;
+  }
+  uint32_t failed = 0;
+  auto check = [&](bool ok, const char* msg) {
+    out(ok ? "[nettest]  ok:   " : "[nettest]  FAIL: ");
+    out(msg);
+    out("\n");
+    if (!ok) failed += 1;
+  };
+  auto err_of = [](Capability c) {
+    return capability_is_valid(c) ? init::NET_OK
+                                  : init::cap_error(c, init::NET_INVALID);
+  };
+  auto qstat_of = [&](Capability q) {
+    init::NetStat st{};
+    net_call(init::NET_CALL_STAT, q, bounded(&st));
+    return st;
+  };
+
+  const init::NetStat base = qstat_of(s_net_quota);
+
+  // 1. Strict separation: quota grants zero access; reach cannot pay.
+  check(err_of(net_call<Capability>(init::NET_CALL_OPEN, s_net_quota,
+                                    s_net_quota, uint64_t{0}, s_vm_quota)) ==
+            init::NET_INVALID,
+        "NetQuota refused as access handle on net.open");
+  check(err_of(net_call<Capability>(init::NET_CALL_CONNECT, s_net_quota,
+                                    s_net_quota, uint64_t{0x0a000202},
+                                    uint64_t{8080}, s_vm_quota)) ==
+            init::NET_INVALID,
+        "NetQuota refused as access handle on net.connect");
+  check(err_of(net_call<Capability>(init::NET_CALL_OPEN, s_net_reach,
+                                    s_net_reach, uint64_t{0}, s_vm_quota)) ==
+            init::NET_INVALID,
+        "NetReach refused as payer on net.open");
+  init::NetQuotaSpec sp1{512, 512, 2, init::NET_RIGHT_QUOTA_ALL, 0};
+  check(err_of(net_call<Capability>(init::NET_CALL_QUOTA, s_net_reach,
+                                    bounded(&sp1), s_vm_quota)) ==
+            init::NET_INVALID,
+        "NetReach refused as parent on net.quota");
+  init::NetReach dummy = init::reach_any();
+  check(err_of(net_call<Capability>(init::NET_CALL_DERIVE, s_net_quota,
+                                    bounded(&dummy), init::NET_RIGHT_PAY,
+                                    s_vm_quota)) == init::NET_BAD_REQUEST,
+        "net.derive on NetQuota refuses a reach");
+
+  // 2. Budget-only quota hierarchy & unused refund.
+  ScopedNetHandle q1;
+  q1.handle = net_call<Capability>(init::NET_CALL_QUOTA, s_net_quota,
+                                   bounded(&sp1), s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetQuota, q1.handle), "derive child NetQuota");
+  const init::NetStat after_q1 = qstat_of(s_net_quota);
+  check(after_q1.tx_used == base.tx_used + 512 &&
+            after_q1.rx_used == base.rx_used + 512 &&
+            after_q1.sock_used == base.sock_used + 2,
+        "child quota reserves tx, rx and sockets from parent");
+  init::NetQuotaSpec sp2{256, 256, 1, init::NET_RIGHT_PAY, 0};
+  Capability q2 = net_call<Capability>(init::NET_CALL_QUOTA, q1.handle,
+                                       bounded(&sp2), s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetQuota, q2), "derive pay-only grandchild");
+  init::NetQuotaSpec sp_over{300, 0, 0, init::NET_RIGHT_PAY, 0};
+  check(err_of(net_call<Capability>(init::NET_CALL_QUOTA, q1.handle,
+                                    bounded(&sp_over), s_vm_quota)) ==
+            init::NET_QUOTA,
+        "over-budget child quota refused");
+  init::NetQuotaSpec sp_tiny{64, 64, 1, init::NET_RIGHT_PAY, 0};
+  check(err_of(net_call<Capability>(init::NET_CALL_QUOTA, q2,
+                                    bounded(&sp_tiny), s_vm_quota)) ==
+            init::NET_PERMISSION,
+        "pay-only quota (no DERIVE) cannot sub-derive");
+  net_call(init::NET_CALL_CLOSE, q1.handle);
+  q1.handle = nullptr;
+  init::NetStat dead{};
+  check(net_call(init::NET_CALL_STAT, q2, bounded(&dead)) == init::NET_INVALID,
+        "closing parent quota cascades to grandchild");
+  const init::NetStat after_close = qstat_of(s_net_quota);
+  check(after_close.tx_used == base.tx_used &&
+            after_close.rx_used == base.rx_used &&
+            after_close.sock_used == base.sock_used,
+        "closing unused quota refunds parent exactly");
+
+  // 3. Monotonic reach narrowing & rights attenuation (AI agent isolation).
+  init::NetReach r_tcp{}, r_wide{}, r_udp{};
+  init::parse_reach("10.0.2.2/32:8080@49152-65535/tcp", &r_tcp);
+  init::parse_reach("10.0.2.0/24:8080@49152-65535/tcp", &r_wide);
+  init::parse_reach("10.0.2.2/32:8080@49152-65535/udp", &r_udp);
+  ScopedNetHandle h_tcp;
+  h_tcp.handle = net_call<Capability>(
+      init::NET_CALL_DERIVE, s_net_reach, bounded(&r_tcp),
+      init::NET_RIGHT_CLIENT | init::NET_RIGHT_DERIVE, s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetReach, h_tcp.handle),
+        "narrow NetReach to single TCP endpoint");
+  check(err_of(net_call<Capability>(init::NET_CALL_DERIVE, h_tcp.handle,
+                                    bounded(&r_wide), init::NET_RIGHT_CLIENT,
+                                    s_vm_quota)) == init::NET_REACH,
+        "cannot widen IP prefix");
+  check(err_of(net_call<Capability>(init::NET_CALL_DERIVE, h_tcp.handle,
+                                    bounded(&r_udp), init::NET_RIGHT_CLIENT,
+                                    s_vm_quota)) == init::NET_REACH,
+        "cannot widen protocol mask");
+  check(err_of(net_call<Capability>(init::NET_CALL_LISTEN, h_tcp.handle,
+                                    s_net_quota, uint64_t{50000}, s_vm_quota)) ==
+            init::NET_PERMISSION,
+        "client-only reach cannot listen");
+  ScopedNetHandle h_leaf;
+  h_leaf.handle = net_call<Capability>(init::NET_CALL_DERIVE, h_tcp.handle,
+                                       nullptr, init::NET_RIGHT_CONNECT | init::NET_RIGHT_RECV,
+                                       s_vm_quota);
+  check(err_of(net_call<Capability>(init::NET_CALL_DERIVE, h_leaf.handle,
+                                    nullptr, init::NET_RIGHT_RECV, s_vm_quota)) ==
+            init::NET_PERMISSION,
+        "reach without DERIVE cannot sub-delegate");
+
+  // 4. Independent composition + attenuated socket handles + tombstone quota.
+  init::NetQuotaSpec sp_shared{1024, 1024, 2, init::NET_RIGHT_PAY, 0};
+  ScopedNetHandle q_shared;
+  q_shared.handle = net_call<Capability>(init::NET_CALL_QUOTA, s_net_quota,
+                                         bounded(&sp_shared), s_vm_quota);
+  init::NetReach ra{}, rb{}, rpin{};
+  init::parse_reach("10.0.2.2/32:5555-5556@50001/udp", &ra);
+  init::parse_reach("10.0.2.2/32:5555-5556@50002/udp", &rb);
+  init::parse_reach("10.0.2.2/32:5555@50001/udp", &rpin);
+  ScopedNetHandle ha, hb;
+  ha.handle = net_call<Capability>(
+      init::NET_CALL_DERIVE, s_net_reach, bounded(&ra),
+      init::NET_RIGHT_SERVER | init::NET_RIGHT_DERIVE, s_vm_quota);
+  hb.handle = net_call<Capability>(init::NET_CALL_DERIVE, s_net_reach,
+                                   bounded(&rb), init::NET_RIGHT_SERVER, s_vm_quota);
+  Capability sa = net_call<Capability>(init::NET_CALL_OPEN, ha.handle,
+                                       q_shared.handle, uint64_t{50001}, s_vm_quota);
+  Capability sb = net_call<Capability>(init::NET_CALL_OPEN, hb.handle,
+                                       q_shared.handle, uint64_t{50002}, s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetSocket, sa) &&
+            sealing::is_sealed_as(OType::NetSocket, sb),
+        "one NetQuota funds sockets on two distinct NetReaches");
+  check(err_of(net_call<Capability>(init::NET_CALL_OPEN, ha.handle,
+                                    q_shared.handle, uint64_t{50001}, s_vm_quota)) ==
+            init::NET_QUOTA,
+        "3rd socket rejected by 2-socket budget");
+
+  // Attenuate socket: recv-only (anti-exfiltration) and pinned send-only (anti-injection).
+  char msg[8] = "hi";
+  Capability msg_ro = capability_and_perms(
+      capability_set_bounds(reinterpret_cast<Capability>(msg), 2), perms::Load);
+  Capability msg_rw = capability_set_bounds(reinterpret_cast<Capability>(msg), 2);
+  Capability s_ro = net_call<Capability>(init::NET_CALL_DERIVE, sa, nullptr,
+                                         init::NET_RIGHT_RECV, s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetSocket, s_ro),
+        "derive recv-only NetSocket handle");
+  check(net_call(init::NET_CALL_SENDTO, s_ro, msg_ro, uint64_t{2},
+                 uint64_t{0x0a000202}, uint64_t{5555}) == init::NET_PERMISSION,
+        "recv-only socket handle blocks sendto");
+  check(net_call(init::NET_CALL_CLOSE, s_ro) == init::NET_OK &&
+            net_call(init::NET_CALL_STAT, s_ro, bounded(&dead)) == init::NET_INVALID &&
+            net_call(init::NET_CALL_STAT, sa, bounded(&dead)) == init::NET_OK,
+        "closing attenuated socket handle leaves parent socket alive");
+
+  Capability s_wo = net_call<Capability>(init::NET_CALL_DERIVE, sa, bounded(&rpin),
+                                         init::NET_RIGHT_SEND, s_vm_quota);
+  check(sealing::is_sealed_as(OType::NetSocket, s_wo),
+        "derive destination-pinned send-only NetSocket handle");
+  check(net_call(init::NET_CALL_RECVFROM, s_wo, msg_rw, uint64_t{2}, nullptr,
+                 uint64_t{1000}) == init::NET_PERMISSION,
+        "send-only socket handle blocks recvfrom");
+  check(net_call(init::NET_CALL_SENDTO, s_wo, msg_ro, uint64_t{2},
+                 uint64_t{0x0a000202}, uint64_t{5556}) == init::NET_REACH,
+        "pinned socket handle blocks other port (5556)");
+  check(net_call(init::NET_CALL_SENDTO, s_wo, msg_ro, uint64_t{2},
+                 uint64_t{0x0a000203}, uint64_t{5555}) == init::NET_REACH,
+        "pinned socket handle blocks other IP");
+
+  // Close quota while sockets are live: tombstone blocks further spending!
+  net_call(init::NET_CALL_CLOSE, q_shared.handle);
+  q_shared.handle = nullptr;
+  check(net_call(init::NET_CALL_SENDTO, s_wo, msg_ro, uint64_t{2},
+                 uint64_t{0x0a000202}, uint64_t{5555}) == init::NET_QUOTA,
+        "closing quota immediately blocks further sends on its sockets");
+
+  // Instant hierarchical revocation via closing reach handles.
+  net_call(init::NET_CALL_CLOSE, ha.handle);
+  ha.handle = nullptr;
+  check(net_call(init::NET_CALL_STAT, sa, bounded(&dead)) == init::NET_INVALID &&
+            net_call(init::NET_CALL_STAT, s_wo, bounded(&dead)) == init::NET_INVALID,
+        "closing NetReach immediately revokes its sockets and child handles");
+  net_call(init::NET_CALL_CLOSE, hb.handle);
+  hb.handle = nullptr;
+  // 5. Shared app ring security: data-only view, rights/reach/quota checks,
+  //    hostile index corruption, and instant revocation on close.
+  {
+    init::NetQuotaSpec sp_ring{4096, 4096, 3, init::NET_RIGHT_PAY, 0};
+    ScopedNetHandle qr;
+    qr.handle = net_call<Capability>(init::NET_CALL_QUOTA, s_net_quota,
+                                     bounded(&sp_ring), s_vm_quota);
+    init::NetReach rr{}, r_pin{}, r_tcp_l{};
+    init::parse_reach("10.0.2.2/32:5555-5556@50010/udp", &rr);
+    init::parse_reach("10.0.2.2/32:5555@50010/udp", &r_pin);
+    init::parse_reach("10.0.2.2/32:0-65535@50011/tcp", &r_tcp_l);
+    ScopedNetHandle hr, h_tcp_l;
+    hr.handle = net_call<Capability>(
+        init::NET_CALL_DERIVE, s_net_reach, bounded(&rr),
+        init::NET_RIGHT_SERVER | init::NET_RIGHT_DERIVE, s_vm_quota);
+    h_tcp_l.handle = net_call<Capability>(
+        init::NET_CALL_DERIVE, s_net_reach, bounded(&r_tcp_l),
+        init::NET_RIGHT_SERVER, s_vm_quota);
+    Capability s_udp = net_call<Capability>(init::NET_CALL_OPEN, hr.handle,
+                                            qr.handle, uint64_t{50010}, s_vm_quota);
+    Capability s_lis = net_call<Capability>(init::NET_CALL_LISTEN, h_tcp_l.handle,
+                                            qr.handle, uint64_t{50011}, s_vm_quota);
+    check(err_of(net_call<Capability>(init::NET_CALL_RING, s_lis, s_vm_quota)) ==
+              init::NET_BAD_REQUEST,
+          "net.ring refuses TCP listener socket");
+    check(err_of(net_call<Capability>(init::NET_CALL_RING, qr.handle, s_vm_quota)) ==
+              init::NET_INVALID,
+          "net.ring refuses non-socket handle");
+
+    Capability s_ro2 = net_call<Capability>(init::NET_CALL_DERIVE, s_udp, nullptr,
+                                            init::NET_RIGHT_RECV, s_vm_quota);
+    Capability s_pin = net_call<Capability>(init::NET_CALL_DERIVE, s_udp, bounded(&r_pin),
+                                            init::NET_RIGHT_SEND, s_vm_quota);
+    Capability ring_ro_cap = net_call<Capability>(init::NET_CALL_RING, s_ro2, s_vm_quota);
+    Capability ring_pin_cap = net_call<Capability>(init::NET_CALL_RING, s_pin, s_vm_quota);
+    const bool caps_ok = capability_is_valid(ring_ro_cap) &&
+                         capability_is_valid(ring_pin_cap);
+    check(caps_ok, "net.ring allocates per-handle shared rings");
+    if (caps_ok) {
+      const bool data_only =
+          capability_has_perms(ring_pin_cap, perms::Load | perms::Store) &&
+          !capability_has_perms(ring_pin_cap, perms::LoadCapability) &&
+          !capability_has_perms(ring_pin_cap, perms::StoreCapability);
+      check(data_only, "shared ring capability is strictly data-only (no caps)");
+      check(err_of(net_call<Capability>(init::NET_CALL_RING, s_pin, s_vm_quota)) ==
+                init::NET_BUSY,
+            "second net.ring on same handle refused");
+
+      auto* ring_ro = static_cast<init::NetRing*>(ring_ro_cap);
+      ring_ro->tx[0].ip = 0x0a000202;
+      ring_ro->tx[0].port = 5555;
+      ring_ro->tx[0].len = 2;
+      ring_ro->tx[0].data[0] = 'a';
+      ring_ro->tx[0].data[1] = 'b';
+      __atomic_store_n(&ring_ro->tx_prod, uint32_t{1}, __ATOMIC_RELEASE);
+      net_call(init::NET_CALL_RING_SYNC, s_ro2, uint64_t{0});
+      check(ring_ro->tx[0].status == init::NET_PERMISSION,
+            "recv-only ring rejects TX slot with NET_PERMISSION");
+
+      auto* ring_pin = static_cast<init::NetRing*>(ring_pin_cap);
+      // Slot 0: disallowed port (5556); Slot 1: oversized len.
+      ring_pin->tx[0].ip = 0x0a000202;
+      ring_pin->tx[0].port = 5556;
+      ring_pin->tx[0].len = 4;
+      ring_pin->tx[1].ip = 0x0a000202;
+      ring_pin->tx[1].port = 5555;
+      ring_pin->tx[1].len = init::NET_RING_DATA_MAX + 1;
+      __atomic_store_n(&ring_pin->tx_prod, uint32_t{2}, __ATOMIC_RELEASE);
+      net_call(init::NET_CALL_RING_SYNC, s_pin, uint64_t{0});
+      check(ring_pin->tx[0].status == init::NET_REACH &&
+                ring_pin->tx[1].status == init::NET_TOO_LARGE,
+            "pinned ring enforces reach and max length per slot");
+
+      // Hostile index corruption: bogus tx_prod / tx_cons / rx_cons must stay bounded.
+      __atomic_store_n(&ring_pin->tx_cons, uint32_t{0xdeadbeefu}, __ATOMIC_RELEASE);
+      __atomic_store_n(&ring_pin->rx_cons, uint32_t{0x12345678u}, __ATOMIC_RELEASE);
+      for (size_t i = 0; i < init::NET_RING_SLOTS; ++i) {
+        ring_pin->tx[i].ip = 0x0a000202;
+        ring_pin->tx[i].port = 5556;  // blocked by reach -> fast rejection
+        ring_pin->tx[i].len = 1;
+      }
+      __atomic_store_n(&ring_pin->tx_prod, uint32_t{0x7ffffffeu}, __ATOMIC_RELEASE);
+      const int64_t synced = net_call(init::NET_CALL_RING_SYNC, s_pin, uint64_t{0});
+      check(synced == static_cast<int64_t>(init::NET_RING_SLOTS) &&
+                ring_pin->tx_cons == 2 + init::NET_RING_SLOTS,
+            "hostile ring indices stay bounded and use net's private tx_cons");
+
+      // Revoking handle immediately invalidates ring_sync.
+      net_call(init::NET_CALL_CLOSE, s_pin);
+      check(net_call(init::NET_CALL_RING_SYNC, s_pin, uint64_t{0}) == init::NET_INVALID,
+            "closing socket handle immediately revokes ring_sync");
+    }
+    net_call(init::NET_CALL_CLOSE, hr.handle);
+    hr.handle = nullptr;
+    net_call(init::NET_CALL_CLOSE, h_tcp_l.handle);
+    h_tcp_l.handle = nullptr;
+    net_call(init::NET_CALL_CLOSE, qr.handle);
+    qr.handle = nullptr;
+  }
+
+  // 6. Randomized ephemeral port allocation (not sequential).
+  {
+    init::NetQuotaSpec sp_ep{4096, 4096, 4, init::NET_RIGHT_PAY, 0};
+    ScopedNetHandle q_ep, r_ep;
+    q_ep.handle = net_call<Capability>(init::NET_CALL_QUOTA, s_net_quota,
+                                       bounded(&sp_ep), s_vm_quota);
+    init::NetReach re{};
+    init::parse_reach("10.0.2.2/32:5555@1-65535/udp", &re);
+    r_ep.handle = net_call<Capability>(init::NET_CALL_DERIVE, s_net_reach,
+                                       bounded(&re), init::NET_RIGHT_CLIENT,
+                                       s_vm_quota);
+    uint16_t ports[4] = {0, 0, 0, 0};
+    bool ok_open = true;
+    for (int i = 0; i < 4; ++i) {
+      Capability s = net_call<Capability>(init::NET_CALL_OPEN, r_ep.handle,
+                                          q_ep.handle, uint64_t{0}, s_vm_quota);
+      init::NetStat st{};
+      if (!sealing::is_sealed_as(OType::NetSocket, s) ||
+          net_call(init::NET_CALL_STAT, s, bounded(&st)) != init::NET_OK) {
+        ok_open = false;
+      } else {
+        ports[i] = st.local_port;
+      }
+    }
+    const bool seq = (ports[1] == ports[0] + 1) && (ports[2] == ports[1] + 1) &&
+                     (ports[3] == ports[2] + 1);
+    check(ok_open && !seq, "ephemeral ports are not allocated sequentially");
+    net_call(init::NET_CALL_CLOSE, r_ep.handle);
+    r_ep.handle = nullptr;
+    net_call(init::NET_CALL_CLOSE, q_ep.handle);
+    q_ep.handle = nullptr;
+  }
+
+  const init::NetStat end = qstat_of(s_net_quota);
+  check(end.tx_used == base.tx_used && end.rx_used == base.rx_used &&
+            end.sock_used == base.sock_used,
+        "all budgets and tombstones reclaimed cleanly");
+
+  out_dec(failed == 0 ? "[nettest]  PASS, " : "[nettest]  FAILED, ", failed,
+          " checks failed\n");
+}
+
+template <typename R = int64_t, typename... A>
+R http_call(uint32_t call, A... args) {
+  return invoke<R>(s_gate_invoke, s_http[call], args...);
+}
+
+void cmd_httptest(char* args) {
+  if (!s_http_ready || !s_net_ready) {
+    out("[httptest] http or net service unavailable\n");
+    return;
+  }
+  uint32_t live_port = 0;
+  char* rest = nullptr;
+  const char* port_arg = first_word(args, &rest);
+  if (*port_arg != '\0') {
+    uint64_t v = 0;
+    for (const char* p = port_arg; *p != '\0'; ++p) {
+      if (*p < '0' || *p > '9') { v = 0; break; }
+      v = v * 10 + static_cast<uint64_t>(*p - '0');
+    }
+    if (v >= 1 && v <= 65535) live_port = static_cast<uint32_t>(v);
+  }
+
+  auto zero_mem = [](void* p, size_t n) {
+    auto* b = static_cast<uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) b[i] = 0;
+  };
+  auto copy_str = [](char* dst, size_t cap, const char* src) {
+    size_t i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; ++i) dst[i] = src[i];
+    dst[i] = '\0';
+  };
+  auto err_of = [](Capability c) {
+    return capability_is_valid(c) ? init::HTTP_OK
+                                  : init::cap_error(c, init::HTTP_INVALID);
+  };
+  auto has_substr = [](const char* buf, size_t len, const char* needle) {
+    size_t nlen = 0;
+    while (needle[nlen] != '\0') ++nlen;
+    if (nlen == 0 || nlen > len) return false;
+    for (size_t i = 0; i + nlen <= len; ++i) {
+      bool m = true;
+      for (size_t j = 0; j < nlen; ++j) {
+        if (buf[i + j] != needle[j]) { m = false; break; }
+      }
+      if (m) return true;
+    }
+    return false;
+  };
+
+  uint32_t failed = 0;
+  auto check = [&](bool ok, const char* what) {
+    out(ok ? "[httptest] ok:   " : "[httptest] FAIL: ");
+    out(what);
+    out("\n");
+    failed += ok ? 0 : 1;
+  };
+
+  const uint16_t target_port = static_cast<uint16_t>(live_port ? live_port : 8080);
+  static const char SECRET_CRED[] = "Authorization: Bearer top-secret-agent-key-999";
+
+  // 1. Mint a sealed HttpEndpoint with an attached secret credential header.
+  alignas(16) init::HttpEndpointSpec spec;
+  zero_mem(&spec, sizeof(spec));
+  spec.ip = 0x0a000202;  // 10.0.2.2
+  spec.port = target_port;
+  spec.methods = init::HTTP_METHOD_GET | init::HTTP_METHOD_POST;
+  spec.rights = init::HTTP_RIGHT_ALL;
+  spec.max_req_bytes = 256;
+  spec.max_resp_bytes = 512;
+  copy_str(spec.host, sizeof(spec.host), "api.local");
+  copy_str(spec.path_prefix, sizeof(spec.path_prefix), "/v1");
+
+  // Reject unsafe credential headers (CRLF injection and Host smuggling).
+  check(err_of(http_call<Capability>(
+            init::HTTP_CALL_ENDPOINT, s_net_reach, s_net_quota, bounded(&spec),
+            ro_str("Authorization: ok\r\nX-Evil: 1"), s_vm_quota)) ==
+            init::HTTP_BAD_REQUEST,
+        "http.endpoint rejects CRLF in credential header");
+  check(err_of(http_call<Capability>(
+            init::HTTP_CALL_ENDPOINT, s_net_reach, s_net_quota, bounded(&spec),
+            ro_str("Host: evil.com"), s_vm_quota)) == init::HTTP_BAD_REQUEST,
+        "http.endpoint rejects Host override in credential header");
+
+  Capability root_ep = http_call<Capability>(
+      init::HTTP_CALL_ENDPOINT, s_net_reach, s_net_quota, bounded(&spec),
+      ro_str(SECRET_CRED), s_vm_quota);
+  check(sealing::is_sealed_as(OType::SealedObject, root_ep),
+        "http.endpoint mints sealed HttpEndpoint with secret credential");
+
+  alignas(16) init::HttpStat st;
+  zero_mem(&st, sizeof(st));
+  check(http_call(init::HTTP_CALL_STAT, root_ep, bounded(&st)) == init::HTTP_OK &&
+            st.ip == spec.ip && st.port == target_port &&
+            st.methods == spec.methods && st.has_credential == 1 &&
+            str_eq(st.host, "api.local") && str_eq(st.path_prefix, "/v1"),
+        "http.stat reports metadata without exposing credential");
+
+  // 2. Narrow via http.derive (prefix /v1/docs, GET-only, no DERIVE).
+  alignas(16) init::HttpDeriveSpec dspec;
+  zero_mem(&dspec, sizeof(dspec));
+  dspec.methods = init::HTTP_METHOD_GET;
+  dspec.rights = init::HTTP_RIGHT_CALL;
+  dspec.max_req_bytes = 0;
+  dspec.max_resp_bytes = 256;
+  copy_str(dspec.path_prefix, sizeof(dspec.path_prefix), "/v1/docs");
+
+  Capability docs_ep = http_call<Capability>(
+      init::HTTP_CALL_DERIVE, root_ep, bounded(&dspec), s_vm_quota);
+  check(sealing::is_sealed_as(OType::SealedObject, docs_ep),
+        "http.derive narrows root endpoint to GET /v1/docs");
+
+  // Widening and re-derivation must fail.
+  alignas(16) init::HttpDeriveSpec bad_d;
+  zero_mem(&bad_d, sizeof(bad_d));
+  bad_d.methods = init::HTTP_METHOD_GET | init::HTTP_METHOD_DELETE;
+  bad_d.rights = init::HTTP_RIGHT_CALL;
+  bad_d.max_req_bytes = 0;
+  bad_d.max_resp_bytes = 256;
+  check(err_of(http_call<Capability>(init::HTTP_CALL_DERIVE, root_ep,
+                                     bounded(&bad_d), s_vm_quota)) ==
+            init::HTTP_PERMISSION,
+        "http.derive refuses wider method bitmask");
+
+  bad_d.methods = init::HTTP_METHOD_GET;
+  bad_d.max_resp_bytes = 1024;
+  check(err_of(http_call<Capability>(init::HTTP_CALL_DERIVE, root_ep,
+                                     bounded(&bad_d), s_vm_quota)) ==
+            init::HTTP_PERMISSION,
+        "http.derive refuses larger max_resp_bytes");
+
+  bad_d.max_resp_bytes = 256;
+  copy_str(bad_d.path_prefix, sizeof(bad_d.path_prefix), "/v1_secret");
+  check(err_of(http_call<Capability>(init::HTTP_CALL_DERIVE, root_ep,
+                                     bounded(&bad_d), s_vm_quota)) ==
+            init::HTTP_PATH,
+        "http.derive refuses sibling prefix /v1_secret");
+
+  copy_str(bad_d.path_prefix, sizeof(bad_d.path_prefix), "/v1/docs/sub");
+  check(err_of(http_call<Capability>(init::HTTP_CALL_DERIVE, docs_ep,
+                                     bounded(&bad_d), s_vm_quota)) ==
+            init::HTTP_PERMISSION,
+        "endpoint without DERIVE cannot sub-delegate");
+
+  // 3. Offline policy enforcement on http.request (never touches wire).
+  alignas(16) char resp_buf[512];
+  alignas(16) init::HttpResponse resp;
+  auto req_try = [&](Capability ep, uint32_t method, const char* path,
+                     uint32_t req_len, const char* body_in,
+                     uint32_t resp_cap) -> int64_t {
+    alignas(16) init::HttpRequest rq;
+    zero_mem(&rq, sizeof(rq));
+    rq.method = method;
+    rq.req_len = req_len;
+    rq.resp_cap = resp_cap;
+    copy_str(rq.path, sizeof(rq.path), path);
+    Capability bcap = req_len > 0
+        ? capability_and_perms(region(const_cast<char*>(body_in), req_len), perms::Load)
+        : nullptr;
+    Capability rcap = resp_cap > 0 ? region(resp_buf, resp_cap) : nullptr;
+    zero_mem(&resp, sizeof(resp));
+    return http_call(init::HTTP_CALL_REQUEST, ep, bounded(&rq), bcap, rcap,
+                     bounded(&resp));
+  };
+
+  check(req_try(docs_ep, init::HTTP_METHOD_POST, "/v1/docs/a", 0, nullptr, 128) ==
+            init::HTTP_METHOD,
+        "GET-only handle blocks POST");
+  check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/admin", 0, nullptr, 128) ==
+            init::HTTP_PATH,
+        "path outside /v1/docs blocked");
+  check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs_secret", 0, nullptr, 128) ==
+            init::HTTP_PATH,
+        "sibling prefix /v1/docs_secret blocked");
+  check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/../admin", 0, nullptr, 128) ==
+            init::HTTP_PATH,
+        "dot-dot path traversal blocked");
+  check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/%2e%2e/admin", 0, nullptr, 128) ==
+            init::HTTP_PATH,
+        "percent-encoded traversal blocked");
+  check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/a\r\nX-Evil: 1", 0, nullptr, 128) ==
+            init::HTTP_PATH,
+        "CRLF header injection in path blocked");
+  check(req_try(root_ep, init::HTTP_METHOD_POST, "/v1/docs/a", 300, resp_buf, 128) ==
+            init::HTTP_TOO_LARGE,
+        "oversized request body blocked");
+
+  // 4. Optional live end-to-end checks against host test server on 10.0.2.2:port.
+  if (live_port != 0) {
+    zero_mem(resp_buf, sizeof(resp_buf));
+    const int64_t r1 = req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/hello",
+                               0, nullptr, 256);
+    check(r1 == init::HTTP_OK && resp.status_code == 200 &&
+              has_substr(resp_buf, resp.body_len, "auth=ok"),
+          "live GET /v1/docs/hello injects secret credential header on wire");
+
+    // Derive a credential-dropped child and verify secret is NOT sent.
+    alignas(16) init::HttpDeriveSpec drop_d;
+    zero_mem(&drop_d, sizeof(drop_d));
+    drop_d.methods = init::HTTP_METHOD_GET;
+    drop_d.rights = init::HTTP_RIGHT_CALL;
+    drop_d.max_req_bytes = 0;
+    drop_d.max_resp_bytes = 256;
+    drop_d.flags = init::HTTP_DERIVE_DROP_CRED;
+    copy_str(drop_d.path_prefix, sizeof(drop_d.path_prefix), "/v1/docs");
+    Capability nocred_ep = http_call<Capability>(
+        init::HTTP_CALL_DERIVE, root_ep, bounded(&drop_d), s_vm_quota);
+    zero_mem(resp_buf, sizeof(resp_buf));
+    const int64_t r2 = req_try(nocred_ep, init::HTTP_METHOD_GET, "/v1/docs/hello",
+                               0, nullptr, 256);
+    check(r2 == init::HTTP_OK && resp.status_code == 401 &&
+              has_substr(resp_buf, resp.body_len, "auth=missing"),
+          "derived DROP_CRED handle withholds credential header");
+
+    // Oversized server response (> 256 B) must be blocked by max_resp_bytes.
+    check(req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/big", 0, nullptr, 512) ==
+              init::HTTP_TOO_LARGE,
+          "live response exceeding max_resp_bytes blocked");
+
+    // Redirect (302) must NOT be followed automatically (prevents credential leak).
+    zero_mem(resp_buf, sizeof(resp_buf));
+    const int64_t r3 = req_try(docs_ep, init::HTTP_METHOD_GET, "/v1/docs/redirect",
+                               0, nullptr, 256);
+    check(r3 == init::HTTP_OK && resp.status_code == 302,
+          "live 302 redirect is returned directly without following");
+
+    // Launch isolated `agent.bin` with ZERO net.* handles and ONLY `docs_ep`.
+    if (s_run_ready) {
+      static launch::Slot s_agent_slot{};
+      Capability caps[1] = {docs_ep};
+      int64_t agent_status = launch::NOT_RUN;
+      const bool ran =
+          launch::start(s_starter, s_agent_slot, "agent", nullptr, 0, "", caps, 1) &&
+          launch::finish(s_starter, s_agent_slot, &agent_status);
+      check(ran && agent_status == 0,
+            "isolated agent.bin (0 net.* handles) calls API via sealed HttpEndpoint");
+    }
+    http_call(init::HTTP_CALL_CLOSE, nocred_ep);
+  }
+
+  // 5. Hierarchical revocation: closing parent immediately revokes child.
+  check(http_call(init::HTTP_CALL_CLOSE, root_ep) == init::HTTP_OK &&
+            http_call(init::HTTP_CALL_STAT, root_ep, bounded(&st)) == init::HTTP_INVALID &&
+            http_call(init::HTTP_CALL_STAT, docs_ep, bounded(&st)) == init::HTTP_INVALID,
+        "http.close(parent) immediately revokes parent and derived child");
+
+  out_dec(failed == 0 ? "[httptest] PASS, " : "[httptest] FAILED, ", failed,
+          " checks failed\n");
+}
+
 // --- Programs ------------------------------------------------------------------
 
 // `run <prog> [<request>=<path> ...] [args]` starts /bin/<prog>.bin with
@@ -832,7 +1465,6 @@ void cmd_quotatest() {
 // the console, fs.*, seal.* and heap.*.
 // Not `naming.lookup`, `sched`, `uart.read`: nothing it could reach further
 // with.
-bool s_run_ready = false;
 Capability s_self_comp = nullptr;
 Capability s_gate_vm_alloc = nullptr;
 Capability s_gate_vm_dealloc = nullptr;
@@ -841,7 +1473,7 @@ Capability s_gate_q_destroy = nullptr;
 Capability s_gate_comp_create = nullptr;
 Capability s_gate_comp_destroy = nullptr;
 Capability s_gate_thread_kill = nullptr;
-launch::Service s_services[1 + init::FS_CALLS + 4 + init::HEAP_CALLS];
+launch::Service s_services[1 + init::FS_CALLS + 4 + init::HEAP_CALLS + init::NET_CALLS + init::HTTP_CALLS];
 constexpr size_t PICKS_MAX = 8;
 
 // Sleeps until `us` have passed, or until something wakes the shell first
@@ -896,18 +1528,39 @@ void cmd_run(char* line) {
   }
   launch::Pick picks[PICKS_MAX];
   ScopedHandle handles[PICKS_MAX];
+  ScopedNetHandle net_handles[PICKS_MAX];
   size_t pick_count = 0;
   for (; pick_count < PICKS_MAX && is_pick(rest); ++pick_count) {
     char* request = first_word(rest, &rest);
     char* path = nullptr;
     split_pick(request, &path);
-    const int64_t status =
-        open_path(path, init::FS_ALL, &handles[pick_count].handle);
-    if (status != init::FS_OK) {
-      fs_fail(path, status);
-      return;
+    if (str_eq(request, "net") && s_net_ready) {
+      init::NetReach nr{};
+      if (!init::parse_reach(path, &nr)) {
+        out("[shell]    bad network reach: ");
+        out(path);
+        out("\n");
+        return;
+      }
+      net_handles[pick_count].handle = net_call<Capability>(
+          init::NET_CALL_DERIVE, s_net_reach, bounded(&nr),
+          init::NET_RIGHT_REACH_ALL, s_vm_quota);
+      if (!sealing::is_sealed_as(OType::NetReach, net_handles[pick_count].handle)) {
+        out("[shell]    net reach refused: ");
+        out(launch::net_status_name(init::cap_error(net_handles[pick_count].handle)));
+        out("\n");
+        return;
+      }
+      picks[pick_count] = launch::Pick{request, net_handles[pick_count].handle};
+    } else {
+      const int64_t status =
+          open_path(path, init::FS_ALL, &handles[pick_count].handle);
+      if (status != init::FS_OK) {
+        fs_fail(path, status);
+        return;
+      }
+      picks[pick_count] = launch::Pick{request, handles[pick_count].handle};
     }
-    picks[pick_count] = launch::Pick{request, handles[pick_count].handle};
   }
   int64_t exit_status = launch::NOT_RUN;
   launch::run(s_starter, name, picks, pick_count, rest, &exit_status);
@@ -979,7 +1632,10 @@ void print_help() {
       "  mv <p> <q> move or rename\n"
       "  freeze <f> make a file read-only for good\n"
       "  df         the disk quota: used and limit\n"
-      "  run <prog> [<request>=<path> ...] [args]\n"
+      "  net        the network reach and quota: used and limit\n"
+      "  nettest    network quota/handle separation and isolation self-test\n"
+      "  httptest [port]  sealed HTTP handle & credential isolation test\n"
+      "  run <prog> [<request>=<path|reach> ...] [args]\n"
       "             run a program with its own /apps/<id>/own and quota <id>,\n"
       "             its links, and each <path> as <request> for this run\n"
       "  link <prog> <request>=<path>  give it <path> as <request> for good\n"
@@ -1673,6 +2329,12 @@ bool execute(char* line) {
     cmd_freeze(rest);
   } else if (str_eq(cmd, "df")) {
     cmd_df();
+  } else if (str_eq(cmd, "net")) {
+    cmd_net();
+  } else if (str_eq(cmd, "nettest")) {
+    cmd_nettest();
+  } else if (str_eq(cmd, "httptest")) {
+    cmd_httptest(rest);
   } else if (str_eq(cmd, "quotatest")) {
     cmd_quotatest();
   } else if (str_eq(cmd, "run")) {
@@ -1903,6 +2565,29 @@ extern "C" int64_t compartment_main(Capability arg) {
         "granted the heap service\n");
   }
 
+  // The network service: separate reach (access) and quota (budget) handles.
+  s_net_reach = rw[SLOT_NET_REACH];
+  s_net_quota = rw[SLOT_NET_QUOTA];
+  s_net_ready = sealing::is_sealed_as(OType::NetReach, s_net_reach) &&
+                sealing::is_sealed_as(OType::NetQuota, s_net_quota);
+  for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
+    s_net[i] = lookup_name(gate_invoke, naming_lookup, init::NET_CALL_NAMES[i]);
+    s_net_ready = s_net_ready && capability_is_valid(s_net[i]);
+  }
+  out(s_net_ready
+          ? "[shell]    net.* resolved by name; reach and network quota received\n"
+          : "[shell]    WARNING: no network service (net.* or handles missing)\n");
+
+  // The HTTP policy service (`http.*`), built on `net` and `sealer`.
+  s_http_ready = true;
+  for (uint32_t i = 0; i < init::HTTP_CALLS; ++i) {
+    s_http[i] = lookup_name(gate_invoke, naming_lookup, init::HTTP_CALL_NAMES[i]);
+    s_http_ready = s_http_ready && capability_is_valid(s_http[i]);
+  }
+  out(s_http_ready
+          ? "[shell]    http.* resolved by name\n"
+          : "[shell]    WARNING: no http service (http.* missing)\n");
+
   // Programs: `run` needs the file system above, the view of `/bin`, and all
   // of these. The manifest asks `init` for every one; a system that will not
   // give them just loses the command.
@@ -1946,6 +2631,14 @@ extern "C" int64_t compartment_main(Capability arg) {
     s_services[service_count++] =
         launch::Service{init::HEAP_CALL_NAMES[i], s_heap_calls[i]};
   }
+  for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
+    s_services[service_count++] =
+        launch::Service{init::NET_CALL_NAMES[i], s_net[i]};
+  }
+  for (uint32_t i = 0; i < init::HTTP_CALLS; ++i) {
+    s_services[service_count++] =
+        launch::Service{init::HTTP_CALL_NAMES[i], s_http[i]};
+  }
   launch::Starter& starter = s_starter;
   starter.invoke = gate_invoke;
   starter.self = self_comp;
@@ -1974,6 +2667,11 @@ extern "C" int64_t compartment_main(Capability arg) {
   starter.bin = s_roots[ROOT_BIN].handle;
   starter.apps = s_roots[ROOT_APPS].handle;
   starter.disk = s_roots[ROOT_DISK].handle;
+  for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
+    starter.net[i] = s_net[i];
+  }
+  starter.net_reach = s_net_reach;
+  starter.net_quota = s_net_quota;
   starter.services = s_services;
   starter.service_count = service_count;
   starter.ticks_per_us = s_ticks_per_us;
@@ -1993,6 +2691,9 @@ extern "C" int64_t compartment_main(Capability arg) {
   // The sweeper's thread, or the machine would never stop (sweeper.cpp).
   if (capability_is_valid(rw[SLOT_SWEEPER_STOP])) {
     invoke<int64_t>(gate_invoke, rw[SLOT_SWEEPER_STOP]);
+  }
+  if (capability_is_valid(rw[SLOT_NET_STOP])) {
+    invoke<int64_t>(gate_invoke, rw[SLOT_NET_STOP]);
   }
 #if defined(SIGNETOS_PAGING)
   // The pager's thread too, or the machine would never stop (blk.cpp, PAGING).

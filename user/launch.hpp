@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "netspec.hpp"
 #include "runtime.hpp"
 
 namespace signetos::user::launch {
@@ -70,6 +71,9 @@ struct Starter {
   Capability bin;   // FsDir: program images, <name>.bin
   Capability apps;  // FsDir: /apps
   Capability disk;  // FsQuota: programs' quotas come out of it
+  Capability net[init::NET_CALLS];
+  Capability net_reach;  // NetReach: programs' reaches narrow from this
+  Capability net_quota;  // NetQuota: programs' network budgets come out of this
   const Service* services;
   size_t service_count;
   uint64_t ticks_per_us;
@@ -85,8 +89,10 @@ struct Pick {
 constexpr int64_t NOT_RUN = -1;  // a program's status if it never ran
 
 constexpr size_t VM_DEFAULT = 64 * 1024;    // for a manifest asking for 0
-constexpr size_t VM_MAX = 8 * 1024 * 1024;  // the most a program may ask
-constexpr uint64_t DISK_MAX = 1024 * 1024;  // the most a program may ask
+constexpr size_t VM_MAX = 32 * 1024 * 1024;  // the most a program may ask
+constexpr uint64_t DISK_MAX = 1024 * 1024;   // the most a program may ask
+constexpr uint64_t NET_MAX_BYTES = 512 * 1024 * 1024;
+constexpr uint32_t NET_MAX_SOCKETS = 256;
 constexpr size_t STACK_BYTES = 64 * 1024;
 constexpr uint32_t BUDGET_US = 20'000;  // CPU: at most this per PERIOD_US
 constexpr uint32_t PERIOD_US = 100'000;
@@ -103,7 +109,8 @@ inline constexpr const char* OWN = "own";    // /apps/<id>/own
 // global capability.
 struct Slot {
   Capability seeds[init::MANIFEST_MAX];
-  uint64_t fs_seeds;  // bit i: seeds[i] is an fs handle `finish` closes
+  uint64_t fs_seeds;   // bit i: seeds[i] is an fs handle `finish` closes
+  uint64_t net_seeds;  // bit i: seeds[i] is a net handle `finish` closes
   uint32_t seed_count;
   uint32_t pad_;
   init::AppRequest request;
@@ -160,6 +167,34 @@ Capability bounded(T* object) {
 template <typename R = int64_t, typename... A>
 R fs(const Starter& starter, uint32_t call, A... args) {
   return invoke<R>(starter.invoke, starter.fs[call], args...);
+}
+
+template <typename R = int64_t, typename... A>
+R net(const Starter& starter, uint32_t call, A... args) {
+  return invoke<R>(starter.invoke, starter.net[call], args...);
+}
+
+inline const char* net_status_name(int64_t status) {
+  switch (status) {
+    case init::NET_OK: return "OK";
+    case init::NET_BAD_REQUEST: return "bad request";
+    case init::NET_INVALID: return "invalid handle";
+    case init::NET_PERMISSION: return "permission denied";
+    case init::NET_QUOTA: return "quota exceeded";
+    case init::NET_NO_MEMORY: return "out of memory";
+    case init::NET_BUSY: return "busy";
+    case init::NET_REACH: return "outside the reach";
+    case init::NET_PORT_IN_USE: return "port in use";
+    case init::NET_UNREACHABLE: return "unreachable";
+    case init::NET_TIMED_OUT: return "timed out";
+    case init::NET_KILLED: return "killed";
+    case init::NET_NO_DEVICE: return "no network device";
+    case init::NET_TOO_LARGE: return "too large";
+    case init::NET_NOT_CONNECTED: return "not connected";
+    case init::NET_RESET: return "reset";
+    case init::NET_WRONG_PROTO: return "wrong protocol";
+    default: return "unknown status";
+  }
 }
 
 // FS_OK if `handle` is a handle, else the error it carries.
@@ -591,6 +626,55 @@ inline Capability open_fs_handle(const Starter& starter,
   return handle;
 }
 
+// Step 3 for a NET_REACH or QUOTA_NET entry, paid for by `memory_quota`.
+inline Capability open_net_handle(const Starter& starter,
+                                  const init::ManifestEntry& entry,
+                                  Capability memory_quota, const Pick* picks,
+                                  size_t pick_count, const char** source) {
+  if (entry.kind == init::MANIFEST_NET_REACH) {
+    Capability base = starter.net_reach;
+    for (size_t i = 0; i < pick_count; ++i) {
+      if (same_text(picks[i].name, "net") &&
+          sealing::is_sealed_as(OType::NetReach, picks[i].handle)) {
+        base = picks[i].handle;
+        *source = "picked";
+        break;
+      }
+    }
+    if (!sealing::is_sealed_as(OType::NetReach, base) ||
+        !capability_is_valid(starter.net[init::NET_CALL_DERIVE]) ||
+        !capability_is_valid(starter.net[init::NET_CALL_STAT])) {
+      return init::status_cap(init::NET_NO_DEVICE);
+    }
+    init::NetReach asked{};
+    if (!init::parse_reach(entry.name, &asked)) {
+      return init::status_cap(init::NET_BAD_REQUEST);
+    }
+    init::NetStat st{};
+    if (net(starter, init::NET_CALL_STAT, base, bounded(&st)) != init::NET_OK) {
+      return init::status_cap(init::NET_INVALID);
+    }
+    init::NetReach granted{};
+    if (!init::reach_intersect(asked, st.reach, &granted)) {
+      return init::status_cap(init::NET_REACH);
+    }
+    return net<Capability>(starter, init::NET_CALL_DERIVE, base,
+                           bounded(&granted),
+                           entry.perms & init::NET_RIGHT_REACH_ALL,
+                           memory_quota);
+  }
+  if (!sealing::is_sealed_as(OType::NetQuota, starter.net_quota) ||
+      !capability_is_valid(starter.net[init::NET_CALL_QUOTA])) {
+    return init::status_cap(init::NET_NO_DEVICE);
+  }
+  const uint64_t tx = entry.amount > NET_MAX_BYTES ? NET_MAX_BYTES : entry.amount;
+  const uint64_t rx = entry.param > NET_MAX_BYTES ? NET_MAX_BYTES : entry.param;
+  const uint32_t socks = entry.count > NET_MAX_SOCKETS ? NET_MAX_SOCKETS : entry.count;
+  init::NetQuotaSpec spec{tx, rx, socks, entry.perms & init::NET_RIGHT_QUOTA_ALL, 0};
+  return net<Capability>(starter, init::NET_CALL_QUOTA, starter.net_quota,
+                         bounded(&spec), memory_quota);
+}
+
 // Step 3: fills `seeds` from the manifest, and `*app_dir` with /apps/<id> if
 // the program has one; it must stay open while the program runs. False if a
 // REQUIRED entry was not met. Prints the grants on one line.
@@ -650,6 +734,10 @@ inline bool fill_seeds(const Starter& starter, const char* program,
         seed = open_fs_handle(starter, entry, *app_dir, id, quota, picks,
                               pick_count, &source);
         break;
+      case init::MANIFEST_NET_REACH:
+      case init::MANIFEST_QUOTA_NET:
+        seed = open_net_handle(starter, entry, quota, picks, pick_count, &source);
+        break;
       case init::MANIFEST_QUOTA_VM:
         seed = quota;
         break;
@@ -679,7 +767,8 @@ inline bool fill_seeds(const Starter& starter, const char* program,
       const int64_t error = init::cap_error(seed, init::FS_OK);
       if (error != init::FS_OK && error != init::FS_NOT_FOUND) {
         out(starter, "(");
-        out(starter, status_name(error));
+        out(starter, init::manifest_is_net(entry.kind) ? net_status_name(error)
+                                                       : status_name(error));
         out(starter, ")");
       }
       const bool required = (entry.flags & init::MANIFEST_REQUIRED) != 0;
@@ -805,6 +894,7 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   using FnQuotaDestroy = decltype(&sys_quota_vm_destroy);
   using FnCompDestroy = decltype(&sys_compartment_destroy);
   slot.fs_seeds = 0;
+  slot.net_seeds = 0;
   slot.seed_count = 0;
   slot.quota = nullptr;
   slot.node = nullptr;
@@ -861,7 +951,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
       known = known || ((entry.kind == init::MANIFEST_DIR ||
                          entry.kind == init::MANIFEST_FILE) &&
                         (entry.flags & init::MANIFEST_OWN) == 0 &&
-                        same_text(entry.name, picks[i].name));
+                        same_text(entry.name, picks[i].name)) ||
+              (entry.kind == init::MANIFEST_NET_REACH &&
+               same_text(picks[i].name, "net") &&
+               sealing::is_sealed_as(OType::NetReach, picks[i].handle));
     }
     if (!known) {
       out(starter, "[run]      ");
@@ -911,6 +1004,8 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
     for (uint32_t i = 0; i < manifest.count; ++i) {
       if (init::manifest_is_fs(manifest.entries[i].kind)) {
         slot.fs_seeds |= uint64_t{1} << i;
+      } else if (init::manifest_is_net(manifest.entries[i].kind)) {
+        slot.net_seeds |= uint64_t{1} << i;
       }
     }
     ok = fill_seeds(starter, program, manifest, quota, node, picks, pick_count,
@@ -985,11 +1080,15 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
     if (((slot.fs_seeds >> i) & 1) != 0 &&
         capability_is_valid(slot.seeds[i])) {
       fs(starter, init::FS_CALL_CLOSE, slot.seeds[i]);
+    } else if (((slot.net_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      net(starter, init::NET_CALL_CLOSE, slot.seeds[i]);
     }
     slot.seeds[i] = nullptr;
   }
   slot.seed_count = 0;
   slot.fs_seeds = 0;
+  slot.net_seeds = 0;
   if (capability_is_valid(quota) &&
       syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
                                     quota) != 0) {
@@ -1026,11 +1125,15 @@ inline bool finish(const Starter& starter, Slot& slot, int64_t* status) {
         capability_is_valid(slot.seeds[i])) {
       fs(starter, init::FS_CALL_CLOSE,
          slot.seeds[i]);  // and all opened through it
+    } else if (((slot.net_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      net(starter, init::NET_CALL_CLOSE, slot.seeds[i]);
     }
     slot.seeds[i] = nullptr;
   }
   slot.seed_count = 0;
   slot.fs_seeds = 0;
+  slot.net_seeds = 0;
   if (capability_is_valid(slot.quota)) {
     if (syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
                                       slot.quota) != 0) {

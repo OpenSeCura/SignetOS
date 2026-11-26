@@ -369,7 +369,8 @@ struct SwapTrailer {
 // The only compartment that knows a physical address. Run once, before
 // `blk`: it sets up the virtio-blk device on a fixed descriptor table in the
 // DMA arena and returns, for `blk`, views that cannot reach that table or the
-// device's queue registers (dma.cpp, WHY THIS IS ENOUGH).
+// device's queue registers (dma.cpp, WHY THIS IS ENOUGH). It does the same
+// for a virtio-net device, in a second arena, for `nic` (below).
 //
 // The arena, as `blk` sees it (`buf`, which starts one page into the arena):
 constexpr size_t   DMA_ARENA_BYTES = 4 * 4096;  // descriptor page + `buf`
@@ -389,14 +390,57 @@ constexpr size_t   DMA_NOTIFY_QUEUE       = 0x050 - DMA_NOTIFY_BASE;
 constexpr size_t   DMA_NOTIFY_IRQ_STATUS  = 0x060 - DMA_NOTIFY_BASE;
 constexpr size_t   DMA_NOTIFY_IRQ_ACK     = 0x064 - DMA_NOTIFY_BASE;
 
+// NIC DMA arena layout: descriptor tables and controlq live in the first
+// NET_DESC_BYTES (hidden from `nic`); per-queue rings and RX/TX slots follow.
+constexpr uint32_t NET_MAX_QUEUES      = 2;
+constexpr uint16_t NET_QUEUE_SIZE      = 64;
+constexpr uint16_t NET_TX_STD_SLOTS    = 48;
+constexpr uint16_t NET_TX_TSO_SLOTS    = 16;
+static_assert(NET_TX_STD_SLOTS + NET_TX_TSO_SLOTS == NET_QUEUE_SIZE);
+constexpr size_t   NET_SLOT_BYTES      = 2048;
+constexpr size_t   NET_TSO_SLOT_BYTES  = 8192;
+constexpr size_t   NET_HDR_BYTES       = 12;      // virtio_net_hdr (VERSION_1)
+constexpr size_t   NIC_FRAME_MAX       = 1514;    // Ethernet frame, no FCS
+constexpr size_t   NIC_FRAME_MIN       = 14;      // header only
+constexpr size_t   NIC_TSO_SEGMENTS    = 4;
+constexpr size_t   NIC_FRAME_TSO_MAX   = 14 + 20 + 20 + NIC_TSO_SEGMENTS * 1460;
+static_assert(NET_HDR_BYTES + NIC_FRAME_MAX <= NET_SLOT_BYTES);
+static_assert(NET_HDR_BYTES + NIC_FRAME_TSO_MAX <= NET_TSO_SLOT_BYTES);
+
+constexpr size_t   NET_DESC_BYTES      = 2 * 4096;  // private to `dma`
+constexpr size_t   NET_QP_RX_AVAIL     = 0x0000;
+constexpr size_t   NET_QP_RX_USED      = 0x0200;
+constexpr size_t   NET_QP_TX_AVAIL     = 0x0600;
+constexpr size_t   NET_QP_TX_USED      = 0x0800;
+constexpr size_t   NET_QP_RX_SLOTS     = 0x1000;
+constexpr size_t   NET_QP_TX_STD_SLOTS = NET_QP_RX_SLOTS + NET_QUEUE_SIZE * NET_SLOT_BYTES;
+constexpr size_t   NET_QP_TX_TSO_SLOTS = NET_QP_TX_STD_SLOTS + NET_TX_STD_SLOTS * NET_SLOT_BYTES;
+constexpr size_t   NET_QP_BYTES        = NET_QP_TX_TSO_SLOTS + NET_TX_TSO_SLOTS * NET_TSO_SLOT_BYTES;
+constexpr size_t   NET_BUF_BYTES       = NET_MAX_QUEUES * NET_QP_BYTES;
+constexpr size_t   NET_ARENA_BYTES     = NET_DESC_BYTES + NET_BUF_BYTES;
+static_assert((NET_QP_BYTES & 4095) == 0);
+static_assert((NET_BUF_BYTES & 4095) == 0);
+
+constexpr uint32_t NIC_FEAT_CSUM       = 1u << 0;  // TX partial checksum offload
+constexpr uint32_t NIC_FEAT_GUEST_CSUM = 1u << 1;  // RX checksum skip
+constexpr uint32_t NIC_FEAT_TSO4       = 1u << 2;  // TX IPv4 TSO offload
+
 struct alignas(16) DmaInterface {
-  Capability buf;           // out: read/write, the arena past its first page
+  Capability buf;           // out: read/write, blk arena past page 0
   Capability notify;        // out: read/write [DMA_NOTIFY_BASE, + BYTES)
+  Capability net_buf;       // out: read/write, NIC arena past NET_DESC_BYTES
+  Capability net_notify;    // out: NIC's [DMA_NOTIFY_BASE, + BYTES)
   uint64_t virtio_slot_bytes;  // in: stride between slots in the window
-  uint64_t capacity_sectors;   // out: device size
+  uint64_t capacity_sectors;   // out: blk device size
   uint32_t virtio_count;    // in: slots in the window
-  uint32_t slot;            // out: the slot the device was found in
+  uint32_t slot;            // out: blk device slot
   int64_t status;           // out: BLK_OK or BLK_NO_DEVICE
+  uint32_t net_slot;        // out: NIC device slot
+  uint32_t net_features;    // out: NIC_FEAT_*
+  uint32_t net_queues;      // out: active RX/TX queue pairs (1..NET_MAX_QUEUES)
+  uint8_t mac[6];           // out: NIC MAC address
+  uint8_t pad_[2];
+  int64_t net_status;       // out: NIC_OK or NIC_NO_DEVICE
 };
 
 // ----------------------------------------------------------------------------
@@ -595,6 +639,359 @@ struct alignas(16) FsInterface {
 };
 
 // ----------------------------------------------------------------------------
+// Network interface driver (`external/services/nic.cpp`)
+// ----------------------------------------------------------------------------
+//   int64_t nic.send(uint64_t queue, Capability descs, Capability data, uint64_t count)
+//   int64_t nic.recv(uint64_t queue, Capability descs, Capability data, uint64_t max_count, uint64_t timeout_us)
+//
+// Batched raw Ethernet frames (up to NIC_BATCH_MAX per call). Only `net` holds
+// these entries.
+constexpr int64_t  NIC_OK          = 0;
+constexpr int64_t  NIC_BAD_REQUEST = -1;
+constexpr int64_t  NIC_NO_DEVICE   = -2;
+constexpr int64_t  NIC_BUSY        = -3;
+constexpr int64_t  NIC_TOO_LARGE   = -4;
+constexpr size_t   NIC_BATCH_MAX   = 16;
+
+constexpr uint32_t NIC_PKT_CSUM_TCP = 1u << 0;  // TX: partial TCP checksum
+constexpr uint32_t NIC_PKT_CSUM_UDP = 1u << 1;  // TX: partial UDP checksum
+constexpr uint32_t NIC_PKT_TSO4     = 1u << 2;  // TX: 4-MSS IPv4 TSO burst
+constexpr uint32_t NIC_PKT_CSUM_OK  = 1u << 3;  // RX: host validated/deferred csum
+
+struct alignas(16) NicPktDesc {
+  uint32_t offset;  // byte offset inside the data buffer
+  uint32_t len;     // frame length
+  uint32_t flags;   // NIC_PKT_*
+  uint32_t pad_;
+};
+
+struct alignas(16) NicInterface {
+  Capability send;          // out: OType::EntryPoint -> nic_send_entry
+  Capability recv;          // out: OType::EntryPoint -> nic_recv_entry
+  Capability buf;           // in: DmaInterface::net_buf
+  Capability notify;        // in: DmaInterface::net_notify
+  Capability irq_wait;      // in: device's sched.irq_wait, or null
+  uint32_t features;        // in: DmaInterface::net_features
+  uint32_t queues;          // in: DmaInterface::net_queues
+  uint8_t mac[6];           // in: DmaInterface::mac
+  uint8_t pad_[2];
+  uint32_t slot;            // in: device's slot
+  int64_t status;           // out: NIC_OK or NIC_NO_DEVICE
+};
+
+// ----------------------------------------------------------------------------
+// Network service (`external/services/net.cpp`)
+// ----------------------------------------------------------------------------
+// Resource budgets and access rights are strictly separate sealed handle types:
+//   - OType::NetQuota  bounds TX bytes, RX bytes and open sockets ONLY. It
+//                      grants zero network access.
+//   - OType::NetReach  grants network access within a reach (IPv4 prefix,
+//                      remote/local port ranges, protocol mask) and operation
+//                      rights (SEND, RECV, CONNECT, LISTEN, DERIVE). It pays
+//                      for nothing.
+//   - OType::NetSocket names a live UDP or TCP socket with per-handle rights
+//                      (and for UDP/listeners, an attenuable reach).
+//
+// Every handle is a caller-funded record paid for by `memory_quota` and forms
+// a tree of handles opened/derived through it. `net.close(h)` closes `h` and
+// every handle opened/derived through `h` immediately (for instant revocation).
+// Closing a `NetQuota` immediately stops new charges and refunds unused budget
+// to its parent (spent TX/RX bytes remain charged to the parent); any live
+// sockets still referencing it cannot spend further bytes and free its
+// tombstone when they close.
+//
+//   int64_t    net.close(Capability handle)
+//   Capability net.quota(Capability parent, const NetQuotaSpec* spec, Capability memory_quota)
+//   Capability net.derive(Capability from, const NetReach* reach, uint32_t rights, Capability memory_quota)
+//   int64_t    net.stat(Capability handle, NetStat* out)
+//   Capability net.open(Capability reach, Capability payer, uint64_t local_port, Capability memory_quota)
+//   int64_t    net.sendto(Capability sock, Capability buf, uint64_t len, uint64_t ip, uint64_t port)
+//   int64_t    net.recvfrom(Capability sock, Capability buf, uint64_t cap, NetAddr* from, uint64_t timeout_us)
+//   Capability net.connect(Capability reach, Capability payer, uint64_t ip, uint64_t port, Capability memory_quota)
+//   Capability net.listen(Capability reach, Capability payer, uint64_t port, Capability memory_quota)
+//   Capability net.accept(Capability listener, Capability payer, uint64_t timeout_us, Capability memory_quota)
+//   int64_t    net.send(Capability sock, Capability buf, uint64_t len)
+//   int64_t    net.recv(Capability sock, Capability buf, uint64_t cap, uint64_t timeout_us)
+//   Capability net.ring(Capability sock, Capability memory_quota)
+//   int64_t    net.ring_sync(Capability sock, uint64_t timeout_us)
+
+constexpr uint8_t  NET_PROTO_UDP       = 1;
+constexpr uint8_t  NET_PROTO_TCP       = 2;
+constexpr uint8_t  NET_PROTO_ALL       = NET_PROTO_UDP | NET_PROTO_TCP;
+
+constexpr uint32_t NET_RIGHT_SEND      = 1u << 0;  // sendto, send
+constexpr uint32_t NET_RIGHT_RECV      = 1u << 1;  // recvfrom, recv
+constexpr uint32_t NET_RIGHT_CONNECT   = 1u << 2;  // TCP connect, UDP open(port 0)
+constexpr uint32_t NET_RIGHT_LISTEN    = 1u << 3;  // TCP listen/accept, UDP bind fixed port
+constexpr uint32_t NET_RIGHT_DERIVE    = 1u << 4;  // derive/narrow child handles or quotas
+constexpr uint32_t NET_RIGHT_PAY       = 1u << 5;  // NetQuota: fund sockets and traffic
+
+constexpr uint32_t NET_RIGHT_IO        = NET_RIGHT_SEND | NET_RIGHT_RECV;
+constexpr uint32_t NET_RIGHT_CLIENT    = NET_RIGHT_CONNECT | NET_RIGHT_IO;
+constexpr uint32_t NET_RIGHT_SERVER    = NET_RIGHT_LISTEN | NET_RIGHT_IO;
+constexpr uint32_t NET_RIGHT_REACH_ALL = NET_RIGHT_SEND | NET_RIGHT_RECV |
+                                         NET_RIGHT_CONNECT | NET_RIGHT_LISTEN |
+                                         NET_RIGHT_DERIVE;
+constexpr uint32_t NET_RIGHT_QUOTA_ALL = NET_RIGHT_PAY | NET_RIGHT_DERIVE;
+constexpr uint32_t NET_RIGHT_SOCK_ALL  = NET_RIGHT_SEND | NET_RIGHT_RECV |
+                                         NET_RIGHT_LISTEN | NET_RIGHT_DERIVE;
+
+constexpr uint32_t NET_KIND_QUOTA      = 1;
+constexpr uint32_t NET_KIND_REACH      = 2;
+constexpr uint32_t NET_KIND_SOCKET     = 3;
+
+constexpr size_t   NET_DATAGRAM_MAX    = 1472;   // UDP payload on 1500-byte MTU
+constexpr size_t   NET_SOCKET_RX_SLOTS = 8;      // UDP datagrams buffered per socket
+constexpr size_t   NET_TCP_RX_RING     = 16384;  // TCP RX buffer per socket (power of 2)
+constexpr size_t   NET_TCP_TX_RING     = 16384;  // TCP TX buffer per socket (power of 2)
+constexpr size_t   NET_TCP_MSS         = 1460;
+constexpr size_t   NET_LISTEN_BACKLOG  = 128;
+constexpr size_t   NET_RING_SLOTS      = 16;     // shared app ring TX/RX slots (power of 2)
+constexpr size_t   NET_RING_DATA_MAX   = NET_DATAGRAM_MAX;
+constexpr uint64_t NET_UDP_OVERHEAD    = 28;     // IPv4 + UDP headers
+constexpr uint64_t NET_TCP_OVERHEAD    = 40;     // IPv4 + TCP headers
+constexpr uint64_t NET_TCP_SYN_COST    = 44;
+constexpr uint64_t NET_ECHO_PER_SECOND = 8;
+constexpr uint64_t NET_WAIT_FOREVER    = ~0ULL;
+constexpr size_t   NET_REACH_STR_MAX   = 64;
+
+constexpr int64_t NET_OK            = 0;
+constexpr int64_t NET_BAD_REQUEST   = -1;   // malformed request, buffer, port or reach
+constexpr int64_t NET_INVALID       = -2;   // not a live handle of the required type
+constexpr int64_t NET_PERMISSION    = -3;   // missing required right
+constexpr int64_t NET_QUOTA         = -4;   // TX/RX bytes or socket budget exhausted
+constexpr int64_t NET_NO_MEMORY     = -5;   // memory_quota could not pay
+constexpr int64_t NET_BUSY          = -6;   // lock unavailable, TX full, or accept busy
+constexpr int64_t NET_REACH         = -7;   // target outside reach
+constexpr int64_t NET_PORT_IN_USE   = -8;
+constexpr int64_t NET_UNREACHABLE   = -9;   // no ARP reply
+constexpr int64_t NET_TIMED_OUT     = -10;
+constexpr int64_t NET_KILLED        = -11;
+constexpr int64_t NET_NO_DEVICE     = -12;
+constexpr int64_t NET_TOO_LARGE     = -13;
+constexpr int64_t NET_NOT_CONNECTED = -14;
+constexpr int64_t NET_RESET         = -15;
+constexpr int64_t NET_WRONG_PROTO   = -16;
+
+// Network reach: IPv4 prefix (host byte order), remote port range, local port
+// range, and protocol bitmask (user/netspec.hpp).
+struct NetReach {
+  uint32_t addr;
+  uint8_t bits;
+  uint8_t protos;
+  uint16_t port_lo;
+  uint16_t port_hi;
+  uint16_t lport_lo;
+  uint16_t lport_hi;
+  uint8_t pad_[2];
+};
+static_assert(sizeof(NetReach) == 16);
+
+struct alignas(16) NetAddr {
+  uint32_t ip;              // host byte order
+  uint16_t port;
+  uint8_t pad_[10];
+};
+
+// Input to `net.quota`: immutable limits and rights for a child NetQuota.
+struct alignas(16) NetQuotaSpec {
+  uint64_t tx_bytes;
+  uint64_t rx_bytes;
+  uint32_t sockets;
+  uint32_t rights;          // subset of parent's NET_RIGHT_QUOTA_ALL
+  uint64_t pad_;
+};
+
+// Output of `net.stat`: inspects any NetQuota, NetReach, or NetSocket handle.
+struct alignas(16) NetStat {
+  uint32_t kind;            // NET_KIND_*
+  uint32_t rights;          // NET_RIGHT_*
+  NetReach reach;           // REACH / SOCKET
+  uint64_t tx_limit;        // QUOTA
+  uint64_t tx_used;         // QUOTA
+  uint64_t rx_limit;        // QUOTA
+  uint64_t rx_used;         // QUOTA
+  uint32_t sock_limit;      // QUOTA
+  uint32_t sock_used;       // QUOTA
+  uint32_t proto;           // SOCKET: NET_PROTO_*
+  uint32_t state;           // SOCKET: TCP_* / 0
+  uint32_t remote_ip;       // SOCKET (TCP)
+  uint16_t local_port;      // SOCKET
+  uint16_t remote_port;     // SOCKET (TCP)
+};
+
+// Shared data-only ring returned by `net.ring`. Contains no pointers or
+// capabilities; `net` keeps authoritative consumer/producer indices privately.
+struct alignas(16) NetRingSlot {
+  uint32_t ip;       // UDP: dst on TX, src on RX (host byte order)
+  uint16_t port;     // UDP: dst on TX, src on RX (host byte order)
+  uint16_t len;      // payload bytes (0..NET_RING_DATA_MAX)
+  int32_t  status;   // completion status written by net (NET_OK or NET_*)
+  uint32_t flags;    // reserved
+  uint8_t  data[NET_RING_DATA_MAX];
+};
+struct alignas(64) NetRing {
+  uint32_t tx_prod;  // written by app
+  uint32_t tx_cons;  // written by net (mirror)
+  uint32_t rx_prod;  // written by net (mirror)
+  uint32_t rx_cons;  // written by app
+  uint32_t pad_[12];
+  NetRingSlot tx[NET_RING_SLOTS];
+  NetRingSlot rx[NET_RING_SLOTS];
+};
+static_assert(sizeof(NetRing) <= 64 * 1024);
+
+// Order of NetInterface::call.
+enum : uint32_t {
+  NET_CALL_CLOSE, NET_CALL_QUOTA, NET_CALL_DERIVE, NET_CALL_STAT,
+  NET_CALL_OPEN, NET_CALL_SENDTO, NET_CALL_RECVFROM,
+  NET_CALL_CONNECT, NET_CALL_LISTEN, NET_CALL_ACCEPT,
+  NET_CALL_SEND, NET_CALL_RECV, NET_CALL_RING, NET_CALL_RING_SYNC, NET_CALLS
+};
+inline constexpr const char* NET_CALL_NAMES[NET_CALLS] = {
+    "net.close",   "net.quota",     "net.derive",  "net.stat",
+    "net.open",    "net.sendto",    "net.recvfrom",
+    "net.connect", "net.listen",    "net.accept",
+    "net.send",    "net.recv",      "net.ring",    "net.ring_sync"};
+
+struct alignas(16) NetInterface {
+  Capability memory_quota;     // in: QuotaVm paying for root_reach + root_quota
+  Capability root_reach;       // out: OType::NetReach ("any", NET_RIGHT_REACH_ALL)
+  Capability root_quota;       // out: OType::NetQuota (unlimited, NET_RIGHT_QUOTA_ALL)
+  Capability call[NET_CALLS];  // out: OType::EntryPoint
+  Capability rx_thread;        // out: OType::EntryPoint -> net_rx_entry
+  Capability stop;             // out: OType::EntryPoint -> net_stop_entry
+  uint64_t timebase_hz;        // in: `time` CSR frequency
+  uint32_t ip;                 // in: host byte order
+  uint32_t netmask;            // in
+  uint32_t gateway;            // in
+  uint32_t features;           // in: DmaInterface::net_features
+  uint32_t queues;             // in: DmaInterface::net_queues
+  uint8_t mac[6];              // in: DmaInterface::mac
+  uint8_t pad_[2];
+  int64_t status;              // out: NET_OK or NET_NO_DEVICE
+};
+
+// ----------------------------------------------------------------------------
+// HTTP policy service (`external/services/http.cpp`)
+// ----------------------------------------------------------------------------
+// Sealed URL/method handles with credential isolation, built on `net` and
+// `sealer`. Callers of `http.request` do not need any `net.*` handles or
+// access to the attached credential header.
+//
+//   Capability http.endpoint(Capability net_reach, Capability net_quota,
+//                            const HttpEndpointSpec* spec,
+//                            Capability cred_header, Capability memory_quota)
+//   Capability http.derive(Capability parent, const HttpDeriveSpec* spec,
+//                          Capability memory_quota)
+//   int64_t    http.close(Capability endpoint)
+//   int64_t    http.stat(Capability endpoint, HttpStat* out)
+//   int64_t    http.request(Capability endpoint, const HttpRequest* req,
+//                           Capability req_body, Capability resp_buf,
+//                           HttpResponse* out)
+
+constexpr uint32_t HTTP_METHOD_GET    = 1u << 0;
+constexpr uint32_t HTTP_METHOD_HEAD   = 1u << 1;
+constexpr uint32_t HTTP_METHOD_POST   = 1u << 2;
+constexpr uint32_t HTTP_METHOD_PUT    = 1u << 3;
+constexpr uint32_t HTTP_METHOD_DELETE = 1u << 4;
+constexpr uint32_t HTTP_METHOD_ALL    = HTTP_METHOD_GET | HTTP_METHOD_HEAD |
+                                        HTTP_METHOD_POST | HTTP_METHOD_PUT |
+                                        HTTP_METHOD_DELETE;
+
+constexpr uint32_t HTTP_RIGHT_CALL    = 1u << 0;
+constexpr uint32_t HTTP_RIGHT_DERIVE  = 1u << 1;
+constexpr uint32_t HTTP_RIGHT_ALL     = HTTP_RIGHT_CALL | HTTP_RIGHT_DERIVE;
+
+constexpr uint32_t HTTP_DERIVE_DROP_CRED = 1u << 0;
+
+constexpr size_t HTTP_HOST_MAX        = 64;
+constexpr size_t HTTP_PREFIX_MAX      = 128;
+constexpr size_t HTTP_PATH_MAX        = 256;
+constexpr size_t HTTP_CRED_MAX        = 256;
+constexpr size_t HTTP_CTYPE_MAX       = 64;
+constexpr size_t HTTP_REQ_BODY_MAX    = 16384;
+constexpr size_t HTTP_RESP_BODY_MAX   = 32768;
+
+constexpr int64_t HTTP_OK             = 0;
+constexpr int64_t HTTP_BAD_REQUEST    = -1;
+constexpr int64_t HTTP_INVALID        = -2;
+constexpr int64_t HTTP_PERMISSION     = -3;
+constexpr int64_t HTTP_METHOD         = -4;
+constexpr int64_t HTTP_PATH           = -5;
+constexpr int64_t HTTP_TOO_LARGE      = -6;
+constexpr int64_t HTTP_NET_ERROR      = -7;
+constexpr int64_t HTTP_NO_MEMORY      = -8;
+constexpr int64_t HTTP_BUSY           = -9;
+constexpr int64_t HTTP_BAD_RESPONSE   = -10;
+
+struct alignas(16) HttpEndpointSpec {
+  uint32_t ip;                          // host byte order
+  uint16_t port;
+  uint16_t pad_;
+  uint32_t methods;                     // HTTP_METHOD_* bitmask
+  uint32_t rights;                      // HTTP_RIGHT_*
+  uint32_t max_req_bytes;               // <= HTTP_REQ_BODY_MAX
+  uint32_t max_resp_bytes;              // <= HTTP_RESP_BODY_MAX
+  char host[HTTP_HOST_MAX];             // NUL-terminated Host header value
+  char path_prefix[HTTP_PREFIX_MAX];    // NUL-terminated, starts with '/'
+};
+
+struct alignas(16) HttpDeriveSpec {
+  uint32_t methods;                     // non-empty subset of parent methods
+  uint32_t rights;                      // subset of parent rights
+  uint32_t max_req_bytes;               // <= parent max_req_bytes
+  uint32_t max_resp_bytes;              // <= parent max_resp_bytes
+  uint32_t flags;                       // HTTP_DERIVE_DROP_CRED
+  uint32_t pad_;
+  char path_prefix[HTTP_PREFIX_MAX];    // empty = keep parent, else must narrow
+};
+
+struct alignas(16) HttpRequest {
+  uint32_t method;                      // single HTTP_METHOD_* bit
+  uint32_t req_len;                     // bytes in req_body
+  uint32_t resp_cap;                    // max bytes caller wants in resp_buf
+  uint32_t timeout_us;                  // 0 = default (5s)
+  char path[HTTP_PATH_MAX];             // NUL-terminated, starts with '/'
+  char content_type[HTTP_CTYPE_MAX];    // optional, e.g. "application/json"
+};
+
+struct alignas(16) HttpResponse {
+  uint32_t status_code;                 // HTTP status code (e.g. 200, 404)
+  uint32_t body_len;                    // bytes written into resp_buf
+  uint32_t total_len;                   // Content-Length if known, else body_len
+  uint32_t truncated;                   // 1 if body exceeded resp_cap
+};
+
+// Public metadata only; never exposes the attached credential header.
+struct alignas(16) HttpStat {
+  uint32_t ip;
+  uint16_t port;
+  uint16_t pad_;
+  uint32_t methods;
+  uint32_t rights;
+  uint32_t max_req_bytes;
+  uint32_t max_resp_bytes;
+  uint32_t has_credential;
+  uint32_t pad2_;
+  uint64_t requests_ok;
+  uint64_t requests_denied;
+  char host[HTTP_HOST_MAX];
+  char path_prefix[HTTP_PREFIX_MAX];
+};
+
+enum : uint32_t {
+  HTTP_CALL_ENDPOINT,
+  HTTP_CALL_DERIVE,
+  HTTP_CALL_CLOSE,
+  HTTP_CALL_STAT,
+  HTTP_CALL_REQUEST,
+  HTTP_CALLS
+};
+inline constexpr const char* HTTP_CALL_NAMES[HTTP_CALLS] = {
+    "http.endpoint", "http.derive", "http.close", "http.stat", "http.request"};
+
+// ----------------------------------------------------------------------------
 // Applications (`external/apps/*.cpp`)
 // ----------------------------------------------------------------------------
 constexpr size_t APP_ARGS_MAX = 64;
@@ -640,6 +1037,15 @@ constexpr size_t RW_SLOT_BLK_SENTRY          = RW_SLOT_PROVISIONED_BASE + 24;
 constexpr size_t RW_SLOT_SEALER_QUOTA        = RW_SLOT_PROVISIONED_BASE + 25;
 constexpr size_t RW_SLOT_SEALER_COMP         = RW_SLOT_PROVISIONED_BASE + 26;
 constexpr size_t RW_SLOT_SEALER_SENTRY       = RW_SLOT_PROVISIONED_BASE + 27;
+constexpr size_t RW_SLOT_NIC_QUOTA           = RW_SLOT_PROVISIONED_BASE + 28;
+constexpr size_t RW_SLOT_NIC_COMP            = RW_SLOT_PROVISIONED_BASE + 29;
+constexpr size_t RW_SLOT_NIC_SENTRY          = RW_SLOT_PROVISIONED_BASE + 30;
+constexpr size_t RW_SLOT_NET_QUOTA           = RW_SLOT_PROVISIONED_BASE + 31;
+constexpr size_t RW_SLOT_NET_COMP            = RW_SLOT_PROVISIONED_BASE + 32;
+constexpr size_t RW_SLOT_NET_SENTRY          = RW_SLOT_PROVISIONED_BASE + 33;
+constexpr size_t RW_SLOT_NET_RX_THREAD       = RW_SLOT_PROVISIONED_BASE + 34;
+static_assert(RW_SLOT_NET_RX_THREAD < compartment::CAP_SLOTS,
+              "init's capability table is too small for its recorded slots");
 
 __attribute__((always_inline)) inline constexpr size_t syscall_slot(
     syscall::Id id) {

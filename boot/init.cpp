@@ -81,6 +81,7 @@
 #include <signetos/hw/platform.hpp>
 
 #include "hw.hpp"
+#include "netspec.hpp"
 #include "runtime.hpp"
 
 namespace signetos::user {
@@ -157,8 +158,10 @@ struct Launcher {
   Capability plic_mmio;
   Capability virtio_mmio;
 
-  // The DMA arena, made for the first DMA entry; one per system.
-  Capability dma_window;
+  // The DMA arenas, one per DMA entry of `dma`'s manifest: blk and nic.
+  static constexpr size_t DMA_ARENAS_MAX = 2;
+  Capability dma_arenas[DMA_ARENAS_MAX];
+  size_t dma_arena_count;
 
   // Entry points by name: what `init` was handed in handshakes, offered to
   // SERVICE entries. Once `naming` is up, anything published is found too.
@@ -166,7 +169,7 @@ struct Launcher {
     const char* name;
     Capability cap;
   };
-  static constexpr size_t NAMED_MAX = 16;
+  static constexpr size_t NAMED_MAX = 24;
   Named named[NAMED_MAX];
   size_t named_count;
   Capability naming_lookup;
@@ -175,6 +178,11 @@ struct Launcher {
   Capability fs_root_dir;
   Capability fs_root_quota;
   Capability fs_calls[init::FS_CALLS];
+
+  // The network (step 8c): root reach, root quota, net entry points.
+  Capability net_root_reach;
+  Capability net_root_quota;
+  Capability net_calls[init::NET_CALLS];
 
   // The scheduler (step 7), for ROOT_SCHED and QUOTA_SCHED entries: its root
   // quota, `sched.quota_derive`, and the QuotaVm that pays for the nodes.
@@ -259,10 +267,8 @@ struct Launcher {
   // image to ask; none on a board without a device window to DMA for, and
   // none once `dma` has run (step 2).
   Capability dma_arena(uint64_t bytes) {
-    if (capability_is_valid(dma_window)) {
-      return dma_window;
-    }
-    if (!capability_is_valid(virtio_mmio) || bytes == 0) {
+    if (!capability_is_valid(virtio_mmio) || bytes == 0 ||
+        dma_arena_count >= DMA_ARENAS_MAX) {
       return nullptr;
     }
     using Fn = decltype(&sys_vm_allocate);
@@ -272,8 +278,35 @@ struct Launcher {
     if (!capability_is_valid(dma)) {
       return nullptr;
     }
-    dma_window = dma;
+    dma_arenas[dma_arena_count++] = dma;
     return dma;
+  }
+
+  template <typename Result = int64_t, typename... Args>
+  Result call_net(uint32_t which, Args... args) const {
+    return ::signetos::user::invoke<Result>(invoke, net_calls[which], args...);
+  }
+
+  Capability open_net_handle(const init::ManifestEntry& entry,
+                             Capability image_quota) {
+    if (entry.kind == init::MANIFEST_NET_REACH) {
+      if (!capability_is_valid(net_root_reach) ||
+          !capability_is_valid(net_calls[init::NET_CALL_DERIVE])) {
+        return nullptr;
+      }
+      init::NetReach reach{};
+      if (!init::parse_reach(entry.name, &reach)) return nullptr;
+      return call_net<Capability>(init::NET_CALL_DERIVE, net_root_reach,
+                                  bounded(&reach), entry.perms, image_quota);
+    }
+    if (!capability_is_valid(net_root_quota)) return nullptr;
+    if (entry.amount == 0 && entry.param == 0 && entry.count == 0) {
+      return call_net<Capability>(init::NET_CALL_DERIVE, net_root_quota,
+                                  nullptr, entry.perms, image_quota);
+    }
+    init::NetQuotaSpec spec{entry.amount, entry.param, entry.count, entry.perms, 0};
+    return call_net<Capability>(init::NET_CALL_QUOTA, net_root_quota,
+                                bounded(&spec), image_quota);
   }
 
   // Calls fs entry point `which` (FS_CALL_*).
@@ -303,12 +336,15 @@ struct Launcher {
     return handle;
   }
 
-  // Closes the fs handles granted into `s_seeds` for `manifest`.
+  // Closes the fs and net handles granted into `s_seeds` for `manifest`.
   void close_fs_seeds(const init::Manifest& manifest) {
     for (uint32_t i = 0; i < manifest.count; ++i) {
       if (init::manifest_is_fs(manifest.entries[i].kind) &&
           s_seeds[i] != nullptr) {
         call_fs(init::FS_CALL_CLOSE, s_seeds[i]);
+      } else if (init::manifest_is_net(manifest.entries[i].kind) &&
+                 s_seeds[i] != nullptr) {
+        call_net(init::NET_CALL_CLOSE, s_seeds[i]);
       }
     }
   }
@@ -383,6 +419,9 @@ struct Launcher {
       case init::MANIFEST_FILE:
       case init::MANIFEST_QUOTA_DISK:
         return open_fs_handle(e, funding);
+      case init::MANIFEST_NET_REACH:
+      case init::MANIFEST_QUOTA_NET:
+        return open_net_handle(e, funding);
       case init::MANIFEST_OTYPE:
         switch (static_cast<OType>(e.count)) {
           case OType::QuotaSched:
@@ -401,6 +440,12 @@ struct Launcher {
             return rw[init::RW_SLOT_SEAL_QUOTA_HEAP];
           case OType::HeapAllocation:
             return rw[init::RW_SLOT_SEAL_HEAP_ALLOC];
+          case OType::NetQuota:
+            return rw[init::RW_SLOT_SEAL_NET_QUOTA];
+          case OType::NetReach:
+            return rw[init::RW_SLOT_SEAL_NET_REACH];
+          case OType::NetSocket:
+            return rw[init::RW_SLOT_SEAL_NET_SOCKET];
           default:
             return nullptr;
         }
@@ -663,18 +708,21 @@ extern "C" int64_t compartment_main(Capability arg) {
   // what `blk` may hold -- the rest of the arena and the notify registers --
   // and it is never entered again (dma.cpp).
   const Started dma = L.start("dma", manifest->dma_img, 0);
-  init::DmaInterface dma_if{};
+  init::DmaInterface dma_if;
+  zero_bytes(&dma_if, sizeof(dma_if));
   dma_if.virtio_slot_bytes = board.virtio_slot_bytes;
   dma_if.virtio_count = static_cast<uint32_t>(board.virtio_count);
   dma_if.status = init::BLK_NO_DEVICE;
+  dma_if.net_status = init::NIC_NO_DEVICE;
   if (capability_is_valid(dma.sentry)) {
     comp_invoke(dma.sentry, bounded(&dma_if));
   }
-  // Nobody after `dma` gets the device window or the arena: every image from
-  // here on is read off the disk `blk` serves, so it is only as trustworthy
-  // as `blk`, and either would let it point the device anywhere.
+  // Nobody after `dma` gets the device window or an arena.
   L.virtio_mmio = nullptr;
-  L.dma_window = nullptr;
+  for (size_t i = 0; i < Launcher::DMA_ARENAS_MAX; ++i) {
+    L.dma_arenas[i] = nullptr;
+  }
+  L.dma_arena_count = Launcher::DMA_ARENAS_MAX;
 
   // =========================================================================
   // 3. `blk`: the block driver
@@ -983,6 +1031,99 @@ extern "C" int64_t compartment_main(Capability arg) {
   rw[init::RW_SLOT_SEAL_QUOTA_HEAP] = nullptr;
   rw[init::RW_SLOT_SEAL_HEAP_ALLOC] = nullptr;
 
+  // -------------------------------------------------------------------------
+  // The network (`nic` and `net`)
+  // -------------------------------------------------------------------------
+  const Started nic = L.start_file("nic.bin");
+  init::NicInterface nic_if;
+  zero_bytes(&nic_if, sizeof(nic_if));
+  nic_if.status = init::NIC_NO_DEVICE;
+  if (dma_if.net_status == init::NIC_OK && capability_is_valid(nic.sentry)) {
+    const uint32_t source = (dma_if.net_slot < platform::MAX_VIRTIO_SLOTS)
+                                ? board.virtio_irq[dma_if.net_slot]
+                                : 0;
+    nic_if.buf = dma_if.net_buf;
+    nic_if.notify = dma_if.net_notify;
+    nic_if.irq_wait = route_irq(source);
+    nic_if.features = dma_if.net_features;
+    nic_if.queues = dma_if.net_queues;
+    for (size_t i = 0; i < 6; ++i) nic_if.mac[i] = dma_if.mac[i];
+    nic_if.slot = dma_if.net_slot;
+    comp_invoke(nic.sentry, bounded(&nic_if));
+  }
+  L.offer("nic.send", nic_if.send);
+  L.offer("nic.recv", nic_if.recv);
+
+  const Started net = L.start_file("net.bin");
+  rw[init::RW_SLOT_SEAL_NET_QUOTA] = nullptr;
+  rw[init::RW_SLOT_SEAL_NET_REACH] = nullptr;
+  rw[init::RW_SLOT_SEAL_NET_SOCKET] = nullptr;
+  init::NetInterface net_if;
+  zero_bytes(&net_if, sizeof(net_if));
+  net_if.memory_quota = L.mem_quota;
+  net_if.timebase_hz = board.timebase_hz;
+  net_if.ip = 0x0a00020f;       // 10.0.2.15 (QEMU user network)
+  net_if.netmask = 0xffffff00;  // /24
+  net_if.gateway = 0x0a000202;  // 10.0.2.2
+  net_if.features = dma_if.net_features;
+  net_if.queues = dma_if.net_queues;
+  for (size_t i = 0; i < 6; ++i) net_if.mac[i] = dma_if.mac[i];
+  net_if.status = init::NET_NO_DEVICE;
+  if (capability_is_valid(net.sentry)) {
+    comp_invoke(net.sentry, bounded(&net_if));
+  }
+  L.net_root_reach = net_if.root_reach;
+  L.net_root_quota = net_if.root_quota;
+  for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
+    L.net_calls[i] = net_if.call[i];
+  }
+  L.offer("net", net.sentry);
+  L.offer("net.stop", net_if.stop);
+  publish("net", net.sentry);
+  for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
+    publish(init::NET_CALL_NAMES[i], net_if.call[i]);
+  }
+  Capability net_rx_thread = nullptr;
+  if (net_if.status == init::NET_OK &&
+      sealing::is_sealed_as(OType::EntryPoint, net_if.rx_thread)) {
+    const uint32_t nq = (net_if.queues >= 1 && net_if.queues <= init::NET_MAX_QUEUES)
+                            ? net_if.queues
+                            : 1;
+    init::ManifestEntry node;
+    zero_bytes(&node, sizeof(node));
+    node.kind = init::MANIFEST_QUOTA_SCHED;
+    node.amount = 10'000 / nq;
+    node.count = 100'000;
+    for (uint32_t q = 0; q < nq; ++q) {
+      const Capability rx_quota = L.tmem_quota(64 * 1024);
+      const Capability rx_node = L.sched_node(node);
+      Capability th = capability_is_valid(rx_quota)
+                          ? thread_create(rx_quota, 32 * 1024, net_if.rx_thread,
+                                          nullptr)
+                          : nullptr;
+      if (q == 0) net_rx_thread = th;
+      if (!capability_is_valid(th) || !capability_is_valid(rx_node) ||
+          !capability_is_valid(sched_thread_register) ||
+          ::signetos::user::invoke<int64_t>(invoke, sched_thread_register, th,
+                                            rx_node) <= 0) {
+        say("[init]     WARNING: no net RX thread; nothing will be received\n");
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // The HTTP policy service (`http`)
+  // -------------------------------------------------------------------------
+  // Built on `net` and `sealer`; publishes `http.*` via naming.
+  {
+    const Started http = L.start_file("http.bin");
+    if (capability_is_valid(http.sentry)) {
+      if (comp_invoke(http.sentry, nullptr) != 0) {
+        say("[init]     WARNING: the http service did not come up\n");
+      }
+    }
+  }
+
   // =========================================================================
   // 9. `shell`
   // =========================================================================
@@ -1104,6 +1245,13 @@ extern "C" int64_t compartment_main(Capability arg) {
   rw[init::RW_SLOT_SEALER_QUOTA] = sealer.quota;
   rw[init::RW_SLOT_SEALER_COMP] = sealer.comp;
   rw[init::RW_SLOT_SEALER_SENTRY] = sealer.sentry;
+  rw[init::RW_SLOT_NIC_QUOTA] = nic.quota;
+  rw[init::RW_SLOT_NIC_COMP] = nic.comp;
+  rw[init::RW_SLOT_NIC_SENTRY] = nic.sentry;
+  rw[init::RW_SLOT_NET_QUOTA] = net.quota;
+  rw[init::RW_SLOT_NET_COMP] = net.comp;
+  rw[init::RW_SLOT_NET_SENTRY] = net.sentry;
+  rw[init::RW_SLOT_NET_RX_THREAD] = net_rx_thread;
   // Read back by the kernel once this thread exits (`init::launch` step 6).
   rw[init::RW_SLOT_SCHED_RUN] = sched_run;
 

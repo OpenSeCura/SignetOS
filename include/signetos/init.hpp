@@ -247,9 +247,15 @@ constexpr size_t RW_SLOT_SEAL_QUOTA_HEAP =
     RW_SLOT_SEAL_OBJECT + 1;                         // OType::QuotaHeap authority
 constexpr size_t RW_SLOT_SEAL_HEAP_ALLOC =
     RW_SLOT_SEAL_QUOTA_HEAP + 1;                     // OType::HeapAllocation authority
+constexpr size_t RW_SLOT_SEAL_NET_QUOTA =
+    RW_SLOT_SEAL_HEAP_ALLOC + 1;                     // OType::NetQuota authority
+constexpr size_t RW_SLOT_SEAL_NET_REACH =
+    RW_SLOT_SEAL_NET_QUOTA + 1;                      // OType::NetReach authority
+constexpr size_t RW_SLOT_SEAL_NET_SOCKET =
+    RW_SLOT_SEAL_NET_REACH + 1;                      // OType::NetSocket authority
 
 constexpr size_t INIT_SEED_COUNT =
-    (RW_SLOT_SEAL_HEAP_ALLOC + 1) - compartment::RW_SLOT_SEED_BASE;
+    (RW_SLOT_SEAL_NET_SOCKET + 1) - compartment::RW_SLOT_SEED_BASE;
 
 // Written by `init` (not seeded): the scheduler's dispatcher entry point.
 // After the `init` thread exits, `launch()` reads this slot back; if it holds
@@ -257,7 +263,7 @@ constexpr size_t INIT_SEED_COUNT =
 // `thread_quota` and re-dispatches that thread every time the running thread
 // exits. That thread is the user-level scheduler's run loop; the kernel never
 // picks threads itself.
-constexpr size_t RW_SLOT_SCHED_RUN = RW_SLOT_SEAL_HEAP_ALLOC + 1;
+constexpr size_t RW_SLOT_SCHED_RUN = RW_SLOT_SEAL_NET_SOCKET + 1;
 constexpr size_t SCHED_RUN_STACK_SIZE = 16 * 1024;
 
 using Status = signetos::Status;

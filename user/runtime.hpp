@@ -152,6 +152,35 @@ inline void print_manifest_entry(Capability invoke_gate, Capability uart_sentry,
       dec(e.count);
       out(" us");
       break;
+    case init::MANIFEST_NET_REACH: {
+      const char rights[] = {
+          (e.perms & init::NET_RIGHT_SEND) != 0 ? 's' : '-',
+          (e.perms & init::NET_RIGHT_RECV) != 0 ? 'r' : '-',
+          (e.perms & init::NET_RIGHT_CONNECT) != 0 ? 'c' : '-',
+          (e.perms & init::NET_RIGHT_LISTEN) != 0 ? 'l' : '-',
+          (e.perms & init::NET_RIGHT_DERIVE) != 0 ? 'd' : '-', '\0'};
+      out(" \"");
+      out(e.name[0] != '\0' ? e.name : "any");
+      out("\" ");
+      out(rights);
+      break;
+    }
+    case init::MANIFEST_QUOTA_NET: {
+      const char rights[] = {
+          (e.perms & init::NET_RIGHT_PAY) != 0 ? 'p' : '-',
+          (e.perms & init::NET_RIGHT_DERIVE) != 0 ? 'd' : '-', '\0'};
+      out(" ");
+      out(rights);
+      if (e.amount != 0 || e.param != 0 || e.count != 0) {
+        out(" ");
+        dec(e.amount);
+        out("/");
+        dec(e.param);
+        out("/");
+        dec(e.count);
+      }
+      break;
+    }
     case init::MANIFEST_ROOT:
     default:
       out(" ");

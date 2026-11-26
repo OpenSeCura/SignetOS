@@ -15,7 +15,7 @@
  */
 
 /*
- * fs.cpp - SignetOS file system
+ * fs.cpp - Proof of concept SignetOS file system
  *
  * Access to files, directories and disk quotas goes only through sealed
  * handles (user/abi.hpp). Each handle is allocated from the caller's memory

@@ -129,7 +129,8 @@ can re-issue with fewer of them.
 | Handle | User right | Administrative right | Held by |
 | --- | --- | --- | --- |
 | **File** (filesystem) | Read it. | Write it, close it. | whoever opened it or was passed it |
-| **Socket** (network service) | Send and receive. | Close it. | whoever opened it or was passed it |
+| **Network reach** (network service) | Open/connect/listen within its IP prefix, port ranges and protocols per its operation rights (`SEND`, `RECV`, `CONNECT`, `LISTEN`). | Narrow further (`DERIVE`); close revokes its subtree. | `net` (root); the shell; narrowed per program or subagent |
+| **Socket** (network service) | Send and/or receive (and accept, for a listener) per its handle rights. | Narrow rights or peer reach (`DERIVE`); closing a derived handle revokes only that view. | whoever opened it or was passed an attenuated handle |
 | **Allocation** (heap service) | Free it; the memory is the plain payload handed out with it. | — | whoever allocated it |
 | **Type key** (sealer) | Unseal objects of the type (§2.3). | Seal objects of the type. | its minter, and whoever it passes the key to |
 | **Sealed object** (sealer) | Pass it on; only a key opens it. | — | anyone it is passed to |
@@ -153,7 +154,7 @@ User-space managers keep the rest:
 | --- | --- | --- | --- | --- | --- |
 | **CPU** (scheduler) | CPU time per period, with a guarantee term | None: threads registered on it run | Register threads, query. | Derive, destroy. | the scheduler (root); the shell derives one per worker and program |
 | **Disk** (filesystem) | Bytes and inodes under one root directory | Files under that directory | Open, read and list under its root. | Create, write and delete files; derive, destroy. | `fs` (root); the shell: `/home` with both rights, `/bin` with the user right only; one per program |
-| **Network** (network service) | Bytes sent and received, and sockets, within a reach (address prefix, ports, protocols) | Sockets within that reach | Open sockets, send and receive within its reach. | Derive, destroy. | `net` (root); the shell; one per program that asks |
+| **Network** (network service) | TX bytes, RX bytes, and open sockets only (grants zero access) | Funds sockets opened via a separate `NetReach` handle | Pay for sockets and traffic (`PAY`). | Derive sub-quotas (`DERIVE`). | `net` (root); the shell; sub-quotas derived per program or subagent |
 | **Heap** (heap service) | Bytes of blocks in one heap: each block's length plus a 16-byte header, charged until the freed block has been swept | Allocations: a sealed handle each, with its plain payload | Allocate blocks. | Derive, destroy; destroying a heap's root quota ends the heap. | whoever made the heap (its root quota), and whoever it derives quotas for; today the program `mstress`, and the shell's `heapstress`, which with `shared` makes one heap and derives one quota for the `mstress` copies it runs |
 
 A leaked quota lets its holder spend or close that budget, and a leaked disk or
@@ -459,9 +460,17 @@ service):
   whoever opened it; closing it closes every handle opened through it. A link
   names a file or directory with rights; only a handle with link can be linked
   to.
-* **Network quotas:** bound bytes sent, bytes received and open sockets, within
-  a reach (an IPv4 prefix, port ranges and protocols) that a child can only
-  narrow.
+* **Network quotas:** bound TX bytes, RX bytes, and open sockets only, and grant
+  access to nothing (`external/services/net.cpp`). Access is granted separately
+  by sealed `NetReach` handles (IPv4 prefix, remote and local port ranges,
+  protocols, and operation rights `SEND`, `RECV`, `CONNECT`, `LISTEN`, `DERIVE`)
+  and `NetSocket` handles (attenuable to send-only, recv-only, or
+  destination-pinned views). Opening, connecting, listening, or accepting takes
+  an access handle and a paying `NetQuota` separately. Every handle is a
+  caller-funded record in a handle tree: closing a handle immediately revokes
+  everything opened or derived through it; closing a `NetQuota` immediately
+  stops new charges and refunds unused allowance to its parent while preserving
+  spent byte accounting.
 * **Heap quotas:** bound the bytes of blocks in one heap, a revocable arena
   (§8) that the heap service allocates against its creator's VM quota. The
   root quota covers the whole heap. A child costs its parent its whole limit

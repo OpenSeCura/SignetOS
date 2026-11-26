@@ -130,6 +130,9 @@ const char* otype_name(uint64_t ct) {
         case OType::FsQuota:        return "FsQuota";
         case OType::FsDir:          return "FsDir";
         case OType::HeapAllocation: return "HeapAllocation";
+        case OType::NetQuota:       return "NetQuota";
+        case OType::NetReach:       return "NetReach";
+        case OType::NetSocket:      return "NetSocket";
     }
     return "unknown";
 }
