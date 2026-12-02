@@ -549,7 +549,7 @@ struct Workspace {
       b.str(")\n");
     }
     for (uint32_t i = 0; i < grant_count; ++i) {
-      b.str("grant/");
+      b.str("/home/");
       b.str(grants[i].name);
       b.str(" (");
       b.rights(grants[i].rights);
@@ -863,7 +863,7 @@ struct Workspace {
     for (uint32_t i = 0; i < grant_count; ++i) {
       if (same(grants[i].name, path) &&
           (grants[i].rights & want) == want) {
-        b.str("already granted: grant/");
+        b.str("already granted: /home/");
         b.str(path);
         b.str(" (");
         b.rights(grants[i].rights);
@@ -897,11 +897,11 @@ struct Workspace {
     g.name[i] = '\0';
     g.handle = h;
     g.rights = stat_rights(h);
-    b.str("granted: grant/");
+    b.str("granted: /home/");
     b.str(g.name);
     b.str(" (");
     b.rights(g.rights);
-    b.str("). Now use fs_read or fs_write with path=\"grant/");
+    b.str("). Now use fs_read or fs_write with path=\"/home/");
     b.str(g.name);
     b.str("\".");
     b.finish();
