@@ -49,6 +49,8 @@ static_assert(offsetof(ReturnFrame, callee_gp) == RET_FRAME_CALLEE_GP);
 static_assert(offsetof(ReturnFrame, mstatus) == RET_FRAME_MSTATUS);
 static_assert(offsetof(ReturnFrame, flags) == RET_FRAME_FLAGS);
 static_assert(offsetof(ReturnFrame, callee_comp) == RET_FRAME_CALLEE_COMP);
+static_assert(offsetof(ReturnFrame, fs) == RET_FRAME_FS0);
+static_assert(offsetof(ReturnFrame, fcsr) == RET_FRAME_FCSR);
 static_assert(sizeof(ReturnFrame) == RET_FRAME_SIZE);
 static_assert(ENTRY_FLAG_TRUSTED == ENTRY_TRUSTED);
 static_assert(static_cast<uint64_t>(Status::NoKernelStack) ==

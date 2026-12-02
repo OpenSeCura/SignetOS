@@ -42,6 +42,9 @@
  *                from the shell and from a program (`run sealtest.bin`)
  *     heapstress [N] [shared] [SCALE] [ITER]
  *                N instances of mstress.bin at once, own heaps or one shared
+ *     fpstress [N] [ROUNDS]
+ *                N instances of fptest.bin at once: the floating-point
+ *                registers across compartment calls and preemption
  *     shutdown   stop the pager and exit. Nothing is registered after that,
  *                so the dispatcher exits too and the kernel powers the
  *                machine off.
@@ -74,15 +77,24 @@ uint64_t s_ticks_per_us = 10;  // `time` ticks per us (/cpus timebase-frequency)
 #else
 #define SHELL_PAGING_MANIFEST(X)
 #endif
+// The shell's CPU node, which its programs' nodes come out of
+// (launch.hpp, BUDGET_MAX_US): what the sweeper's tenth, the network RX
+// thread's tenth, and (with paging) the pager's quarter of the machine leave.
+#if defined(SIGNETOS_PAGING)
+#define SHELL_BUDGET_US 55'000
+#else
+#define SHELL_BUDGET_US 80'000
+#endif
 #define SHELL_MANIFEST(X)                                                      \
   M_QUOTA_VM(X, VM_QUOTA)                                                      \
   M_QUOTA_THREAD(X, THREAD_QUOTA, 256ULL * 1024 * 1024)                        \
-  M_QUOTA_SCHED(X, SCHED_QUOTA, 50'000, 100'000)                               \
+  M_QUOTA_SCHED(X, SCHED_QUOTA, SHELL_BUDGET_US, 100'000)                      \
   M_SYSCALL(X, SYS_VM_ALLOC, vm_allocate)                                      \
   M_SYSCALL(X, SYS_VM_DEALLOC, vm_deallocate)                                  \
   M_SYSCALL(X, SYS_QUOTA_VM_DERIVE, quota_vm_derive)                           \
   M_SYSCALL(X, SYS_QUOTA_VM_DESTROY, quota_vm_destroy)                         \
   M_SYSCALL(X, SYS_COMP_INVOKE, compartment_invoke)                            \
+  M_SYSCALL(X, SYS_SENTRY, sentry)                                             \
   M_SYSCALL(X, SYS_COMP_CREATE, compartment_create)                            \
   M_SYSCALL(X, SYS_COMP_DESTROY, compartment_destroy)                          \
   M_SYSCALL(X, SYS_THREAD_CREATE, thread_create)                               \
@@ -104,12 +116,14 @@ uint64_t s_ticks_per_us = 10;  // `time` ticks per us (/cpus timebase-frequency)
         "apps")                                                                \
   M_NET_REACH(X, NET_REACH, 0, ::signetos::init::NET_RIGHT_REACH_ALL, "any")   \
   M_QUOTA_NET(X, NET_QUOTA, 0, ::signetos::init::NET_RIGHT_QUOTA_ALL, 0, 0, 0)
-// 1 GiB of address space: the shell's own image and tables, its programs'
+// 3.5 GiB of address space: the shell's own image and tables, its programs'
 // scheduler nodes, and -- `run <file>` -- the buffer a program is read into
-// plus the VM sub-quota its compartment lives on while it runs. A program's
-// thread is paid from THREAD_QUOTA. Freed memory stays charged until a sweep
-// reclaims it, so both are sized for many programs, not one.
-SIGNETOS_MANIFEST(SHELL_MANIFEST, 1024ULL * 1024 * 1024)
+// plus the VM sub-quota its compartment lives on while it runs (at most
+// launch::VM_MAX). A program's thread is paid from THREAD_QUOTA. Freed
+// memory stays charged until a sweep reclaims it, so both are sized for many
+// programs, not one. A quota is a budget, not memory: on a machine with less
+// RAM than a program's quota allows, its allocations are what fail.
+SIGNETOS_MANIFEST(SHELL_MANIFEST, 3584ULL * 1024 * 1024)
 
 // Console state. One shell thread, so plain globals.
 Capability s_gate_invoke = nullptr;
@@ -204,6 +218,11 @@ bool s_net_ready = false;
 // The HTTP policy service (`http.*`), built on `net` and `sealer`.
 Capability s_http[init::HTTP_CALLS];
 bool s_http_ready = false;
+
+// The paravirtualized NPU service (`npu.*`, optional virtio-serial).
+Capability s_npu[init::NPU_CALLS];
+bool s_npu_ready = false;
+
 bool s_run_ready = false;
 
 // Buffers that cross into `fs` live here rather than on the (narrowed) stack:
@@ -1455,6 +1474,125 @@ void cmd_httptest(char* args) {
           " checks failed\n");
 }
 
+void cmd_nputest() {
+  if (!s_npu_ready) {
+    out("[nputest]  npu service unavailable\n");
+    return;
+  }
+  uint32_t failed = 0;
+  auto zero_mem = [](void* dst, size_t n) {
+    auto* volatile d = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) d[i] = 0;
+  };
+  auto check = [&](bool ok, const char* msg) {
+    out(ok ? "[nputest]  ok:   " : "[nputest]  FAIL: ");
+    out(msg);
+    out("\n");
+    if (!ok) failed += 1;
+  };
+  auto npu_rpc = [&](Capability sess, init::NpuFrame* req,
+                     init::NpuFrame* resp) -> int64_t {
+    req->magic = init::NPU_WIRE_MAGIC;
+    return invoke<int64_t>(
+        s_gate_invoke, s_npu[init::NPU_CALL_RPC], sess,
+        capability_and_perms(bounded(req), perms::Load),
+        capability_and_perms(bounded(resp), perms::Store));
+  };
+
+  // 1. Open two independent sealed NpuSession handles.
+  Capability sess_a = invoke<Capability>(s_gate_invoke,
+                                         s_npu[init::NPU_CALL_OPEN], s_vm_quota);
+  Capability sess_b = invoke<Capability>(s_gate_invoke,
+                                         s_npu[init::NPU_CALL_OPEN], s_vm_quota);
+  check(sealing::is_sealed_as(OType::SealedObject, sess_a) &&
+            sealing::is_sealed_as(OType::SealedObject, sess_b),
+        "open two sealed NpuSession handles");
+  if (!capability_is_valid(sess_a) || !capability_is_valid(sess_b)) {
+    if (capability_is_valid(sess_a))
+      invoke<int64_t>(s_gate_invoke, s_npu[init::NPU_CALL_CLOSE], sess_a);
+    if (capability_is_valid(sess_b))
+      invoke<int64_t>(s_gate_invoke, s_npu[init::NPU_CALL_CLOSE], sess_b);
+    out_dec("[nputest]  FAILED, ", failed, " checks failed\n");
+    return;
+  }
+
+  alignas(16) init::NpuFrame req, resp;
+
+  // 2. Reject invalid / wrong-type handles and forbidden opcodes.
+  zero_mem(&req, sizeof(req));
+  zero_mem(&resp, sizeof(resp));
+  req.op = init::NPU_OP_PING;
+  check(npu_rpc(nullptr, &req, &resp) == init::NPU_INVALID,
+        "npu.rpc refuses null session handle");
+  check(npu_rpc(s_roots[ROOT_HOME].handle, &req, &resp) == init::NPU_INVALID,
+        "npu.rpc refuses non-NPU handle (/home)");
+  req.op = init::NPU_OP_SESSION_CLOSE;
+  check(npu_rpc(sess_a, &req, &resp) == init::NPU_BAD_REQUEST,
+        "npu.rpc refuses SESSION_CLOSE opcode");
+
+  // 3. Prefill 3 tokens on A; verify B remains at pos 0.
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_PREFILL;
+  req.flags = init::NPU_FLAG_FULL;
+  req.count = 3;
+  req.tokens[0] = 2;
+  req.tokens[1] = 10;
+  req.tokens[2] = 20;
+  check(npu_rpc(sess_a, &req, &resp) == init::NPU_OK && resp.status == 0 &&
+            resp.pos == 3 && resp.session_id == 0,
+        "session A prefills 3 tokens (pos=3, session_id scrubbed)");
+
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_PING;
+  check(npu_rpc(sess_b, &req, &resp) == init::NPU_OK && resp.status == 0 &&
+            resp.pos == 0,
+        "session B remains isolated at pos=0");
+
+  // 4. Prefill 1 token on B and reset B; verify A stays at pos 3.
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_PREFILL;
+  req.flags = init::NPU_FLAG_FULL;
+  req.count = 1;
+  req.tokens[0] = 2;
+  check(npu_rpc(sess_b, &req, &resp) == init::NPU_OK && resp.status == 0 &&
+            resp.pos == 1,
+        "session B prefills 1 token independently (pos=1)");
+
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_RESET;
+  check(npu_rpc(sess_b, &req, &resp) == init::NPU_OK && resp.pos == 0,
+        "session B resets to pos=0");
+
+  // 5. Spoof session_id=2 from session A; driver must stamp A's sealed ID.
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_PING;
+  req.session_id = 2;
+  check(npu_rpc(sess_a, &req, &resp) == init::NPU_OK && resp.status == 0 &&
+            resp.pos == 3,
+        "spoofed session_id ignored: session A still sees own pos=3");
+
+  // 6. Close A -> A revoked immediately while B stays live.
+  check(invoke<int64_t>(s_gate_invoke, s_npu[init::NPU_CALL_CLOSE], sess_a) ==
+            init::NPU_OK,
+        "close session A");
+  zero_mem(&req, sizeof(req));
+  req.op = init::NPU_OP_PING;
+  check(npu_rpc(sess_a, &req, &resp) == init::NPU_INVALID,
+        "closed session A rejected by npu.rpc");
+  check(invoke<int64_t>(s_gate_invoke, s_npu[init::NPU_CALL_CLOSE], sess_a) ==
+            init::NPU_INVALID,
+        "double-close session A rejected");
+  check(npu_rpc(sess_b, &req, &resp) == init::NPU_OK && resp.pos == 0,
+        "session B remains usable after session A closed");
+
+  check(invoke<int64_t>(s_gate_invoke, s_npu[init::NPU_CALL_CLOSE], sess_b) ==
+            init::NPU_OK,
+        "close session B");
+
+  out_dec(failed == 0 ? "[nputest]  PASS, " : "[nputest]  FAILED, ", failed,
+          " checks failed\n");
+}
+
 // --- Programs ------------------------------------------------------------------
 
 // `run <prog> [<request>=<path> ...] [args]` starts /bin/<prog>.bin with
@@ -1462,9 +1600,11 @@ void cmd_httptest(char* args) {
 // file or directory for this run; `link <prog> <request>=<path>` gives it for
 // good, and `unlink` takes it back. A program can be given only what the
 // shell holds: its roots, its quotas, and the services in `s_services` --
-// the console, fs.*, seal.* and heap.*.
-// Not `naming.lookup`, `sched`, `uart.read`: nothing it could reach further
-// with.
+// the console, fs.*, seal.*, heap.*, net.*, http.*, and `uart.read`: the
+// keyboard, which is the program's while it runs, as the shell reads nothing
+// until the program has ended. A program's grants are printed when it starts,
+// `uart.read` among them. Not `naming.lookup`, `sched`: nothing it could reach
+// further with.
 Capability s_self_comp = nullptr;
 Capability s_gate_vm_alloc = nullptr;
 Capability s_gate_vm_dealloc = nullptr;
@@ -1473,8 +1613,17 @@ Capability s_gate_q_destroy = nullptr;
 Capability s_gate_comp_create = nullptr;
 Capability s_gate_comp_destroy = nullptr;
 Capability s_gate_thread_kill = nullptr;
-launch::Service s_services[1 + init::FS_CALLS + 4 + init::HEAP_CALLS + init::NET_CALLS + init::HTTP_CALLS];
+Capability s_fs_grant = nullptr;    // on-demand single-file powerbox entry
+Capability s_http_grant = nullptr;  // on-demand HTTP endpoint powerbox entry
+launch::Service s_services[5 + init::FS_CALLS + 4 + init::HEAP_CALLS + init::NET_CALLS + init::HTTP_CALLS];
 constexpr size_t PICKS_MAX = 8;
+
+// Active foreground `run` slot eligible for `fs.grant`, and any `model` pick
+// path that `fs.grant` must refuse to grant. Set only while `cmd_run` runs a
+// single foreground program.
+launch::Slot* s_grant_slot = nullptr;
+char s_grant_deny_path[129] = {};
+uint32_t s_grant_busy = 0;
 
 // Sleeps until `us` have passed, or until something wakes the shell first
 // (a keystroke); callers loop on whatever they are waiting for.
@@ -1482,7 +1631,7 @@ constexpr size_t PICKS_MAX = 8;
   invoke<int64_t>(s_gate_invoke, s_sched_block, us);
 }
 
-// Whether the word at `text` is `<request>=<path>`.
+// Whether the word at `text` is `<request>=<path>[:r|:a|:ra|:rw]`.
 bool is_pick(const char* text) {
   for (const char* cursor = text; *cursor != '\0' && *cursor != ' '; ++cursor) {
     if (*cursor == '/') {
@@ -1495,8 +1644,11 @@ bool is_pick(const char* text) {
   return false;
 }
 
-// Splits `<request>=<path>` in place: the request stays in `word`.
-bool split_pick(char* word, char** path) {
+// Splits `<request>=<value>[:<rights>]` in place: the request stays in `word`,
+// `*path` gets the value (for FS paths, any recognized `:r`, `:a`, `:ra`, `:rw`
+// suffix is stripped and returned in `*rights`; `http://...` URLs are left
+// untouched for `parse_http_pick`).
+bool split_pick(char* word, char** path, uint32_t* rights = nullptr) {
   if (!is_pick(word)) {
     return false;
   }
@@ -1505,8 +1657,372 @@ bool split_pick(char* word, char** path) {
     ++cursor;
   }
   *cursor = '\0';
-  *path = cursor + 1;
+  char* p = cursor + 1;
+  uint32_t mask = init::FS_ALL;
+  const bool is_http_url =
+      p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+      p[4] == ':' && p[5] == '/' && p[6] == '/';
+  if (!is_http_url) {
+    char* colon = nullptr;
+    for (char* s = p; *s != '\0'; ++s) {
+      if (*s == ':') {
+        colon = s;
+      }
+    }
+    if (colon != nullptr && colon > p) {
+      const char* spec = colon + 1;
+      if (str_eq(spec, "r")) {
+        mask = init::FS_READ;
+        *colon = '\0';
+      } else if (str_eq(spec, "a")) {
+        mask = init::FS_ADD;
+        *colon = '\0';
+      } else if (str_eq(spec, "ra")) {
+        mask = init::FS_READ | init::FS_ADD;
+        *colon = '\0';
+      } else if (str_eq(spec, "rw")) {
+        mask = init::FS_ALL;
+        *colon = '\0';
+      }
+    }
+  }
+  *path = p;
+  if (rights != nullptr) {
+    *rights = mask;
+  }
   return true;
+}
+
+struct ScopedHttpHandle {
+  Capability handle = nullptr;
+  ~ScopedHttpHandle() {
+    if (capability_is_valid(handle)) {
+      http_call(init::HTTP_CALL_CLOSE, handle);
+    }
+  }
+};
+
+void zero_mem(void* p, size_t n) {
+  auto* volatile d = static_cast<volatile uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) d[i] = 0;
+}
+
+// Strict validation helpers for HTTP endpoints (matching external/services/http.cpp).
+bool safe_http_host(const char* s, size_t max) {
+  size_t n = 0;
+  while (n < max && s[n] != '\0') ++n;
+  if (n == 0 || n == max) return false;
+  for (size_t i = 0; i < n; ++i) {
+    const char c = s[i];
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '.';
+    if (!ok) return false;
+  }
+  return s[0] != '.' && s[n - 1] != '.';
+}
+
+bool safe_http_prefix(const char* s, size_t max) {
+  size_t n = 0;
+  while (n < max && s[n] != '\0') ++n;
+  if (n == 0 || n == max || s[0] != '/') return false;
+  auto is_hex = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+  };
+  auto hex_v = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    return static_cast<uint8_t>(c - 'A' + 10);
+  };
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c < 0x21 || c > 0x7e || c == '\\' || c == '#' || c == '?') return false;
+  }
+  size_t seg_start = 1;
+  for (size_t i = 1; i <= n; ++i) {
+    if (i < n && s[i] == '%') {
+      if (i + 2 >= n || !is_hex(s[i + 1]) || !is_hex(s[i + 2])) return false;
+      const uint8_t dec =
+          static_cast<uint8_t>((hex_v(s[i + 1]) << 4) | hex_v(s[i + 2]));
+      if (dec == '.' || dec == '/' || dec == '\\' || dec == 0 ||
+          dec == '\r' || dec == '\n') {
+        return false;
+      }
+    }
+    if (i == n || s[i] == '/') {
+      const size_t slen = i - seg_start;
+      if (slen == 0 && i < n) return false;
+      if (slen == 1 && s[seg_start] == '.') return false;
+      if (slen == 2 && s[seg_start] == '.' && s[seg_start + 1] == '.') {
+        return false;
+      }
+      seg_start = i + 1;
+    }
+  }
+  return true;
+}
+
+bool parse_http_methods(const char* s, uint32_t* out_mask) {
+  if (s == nullptr || *s == '\0') return false;
+  uint32_t mask = 0;
+  auto match_word = [&](const char* start, size_t len, const char* lit) {
+    for (size_t i = 0; i < len; ++i) {
+      if (lit[i] == '\0') return false;
+      char c = start[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+      if (c != lit[i]) return false;
+    }
+    return lit[len] == '\0';
+  };
+  while (*s != '\0') {
+    const char* start = s;
+    while (*s != '\0' && *s != ',') ++s;
+    const size_t len = static_cast<size_t>(s - start);
+    if (match_word(start, len, "get")) mask |= init::HTTP_METHOD_GET;
+    else if (match_word(start, len, "head")) mask |= init::HTTP_METHOD_HEAD;
+    else if (match_word(start, len, "post")) mask |= init::HTTP_METHOD_POST;
+    else if (match_word(start, len, "put")) mask |= init::HTTP_METHOD_PUT;
+    else if (match_word(start, len, "delete")) mask |= init::HTTP_METHOD_DELETE;
+    else return false;
+    if (*s == ',') {
+      ++s;
+      if (*s == '\0') return false;
+    }
+  }
+  *out_mask = mask;
+  return mask != 0;
+}
+
+void out_http_methods(uint32_t mask) {
+  bool first = true;
+  auto emit = [&](uint32_t bit, const char* name) {
+    if ((mask & bit) != 0) {
+      if (!first) out(",");
+      out(name);
+      first = false;
+    }
+  };
+  emit(init::HTTP_METHOD_GET, "GET");
+  emit(init::HTTP_METHOD_HEAD, "HEAD");
+  emit(init::HTTP_METHOD_POST, "POST");
+  emit(init::HTTP_METHOD_PUT, "PUT");
+  emit(init::HTTP_METHOD_DELETE, "DELETE");
+}
+
+// Parses `http://<host>[:<port>][/<prefix>][:<methods>]`.
+// Defaults: port 80, prefix "/", methods HTTP_METHOD_GET (read-only).
+bool parse_http_pick(const char* url, char* host, size_t host_cap,
+                     uint16_t* out_port, char* prefix, size_t prefix_cap,
+                     uint32_t* out_methods) {
+  if (url[0] != 'h' || url[1] != 't' || url[2] != 't' || url[3] != 'p' ||
+      url[4] != ':' || url[5] != '/' || url[6] != '/') {
+    return false;
+  }
+  const char* p = url + 7;
+  const char* hstart = p;
+  while (*p != '\0' && *p != ':' && *p != '/') ++p;
+  const size_t hlen = static_cast<size_t>(p - hstart);
+  if (hlen == 0 || hlen >= host_cap) return false;
+  for (size_t i = 0; i < hlen; ++i) host[i] = hstart[i];
+  host[hlen] = '\0';
+  if (!safe_http_host(host, host_cap)) return false;
+
+  uint16_t port = 80;
+  uint32_t methods = init::HTTP_METHOD_GET;
+  bool got_methods = false;
+
+  if (*p == ':') {
+    ++p;
+    if (*p >= '0' && *p <= '9') {
+      uint64_t v = 0;
+      while (*p >= '0' && *p <= '9') {
+        v = v * 10 + static_cast<uint64_t>(*p++ - '0');
+        if (v > 65535) return false;
+      }
+      if (v == 0) return false;
+      port = static_cast<uint16_t>(v);
+      if (*p == ':') {
+        // `http://host:port:methods` with implicit `/` prefix.
+        ++p;
+        if (!parse_http_methods(p, &methods)) return false;
+        got_methods = true;
+        while (*p != '\0') ++p;
+      }
+    } else {
+      // `http://host:methods` with implicit port 80 and `/` prefix.
+      if (!parse_http_methods(p, &methods)) return false;
+      got_methods = true;
+      while (*p != '\0') ++p;
+    }
+  }
+
+  if (*p == '\0') {
+    prefix[0] = '/';
+    prefix[1] = '\0';
+  } else if (*p == '/' && !got_methods) {
+    // Look for an optional trailing `:<methods>` suffix in the path.
+    const char* last_colon = nullptr;
+    for (const char* s = p; *s != '\0'; ++s) {
+      if (*s == ':') last_colon = s;
+    }
+    const char* pend = p;
+    while (*pend != '\0') ++pend;
+    if (last_colon != nullptr) {
+      uint32_t m = 0;
+      if (parse_http_methods(last_colon + 1, &m)) {
+        methods = m;
+        pend = last_colon;
+      }
+    }
+    const size_t plen = static_cast<size_t>(pend - p);
+    if (plen == 0 || plen >= prefix_cap) return false;
+    for (size_t i = 0; i < plen; ++i) prefix[i] = p[i];
+    prefix[plen] = '\0';
+  } else {
+    return false;
+  }
+  if (!safe_http_prefix(prefix, prefix_cap)) return false;
+  *out_port = port;
+  *out_methods = methods;
+  return true;
+}
+
+// Resolves `host` to an IPv4 address (host byte order) inside the shell so
+// sandboxed compartments never hold DNS or raw UDP authority. Accepts IPv4
+// literals directly; otherwise sends a single RFC 1035 A-record query to
+// QEMU's SLiRP DNS server (10.0.2.3:53) over a tightly pinned temporary socket.
+bool dns_resolve_a(const char* host, uint32_t* out_ip) {
+  if (init::parse_ip(host, out_ip)) {
+    return *out_ip != 0;
+  }
+  if (!s_net_ready) return false;
+
+  constexpr uint32_t DNS_SERVER_IP = 0x0a000203;  // 10.0.2.3 (QEMU user-net)
+  constexpr uint16_t DNS_PORT = 53;
+  constexpr uint64_t DNS_TIMEOUT_US = 2'000'000;
+
+  alignas(16) uint8_t query[256];
+  zero_mem(query, sizeof(query));
+  const uint16_t txid = static_cast<uint16_t>((now_us() ^ 0x5a3cu) & 0xffffu);
+  query[0] = static_cast<uint8_t>(txid >> 8);
+  query[1] = static_cast<uint8_t>(txid & 0xff);
+  query[2] = 0x01;  // RD = 1
+  query[5] = 0x01;  // QDCOUNT = 1
+
+  size_t qlen = 12;
+  const char* p = host;
+  while (*p != '\0') {
+    const char* lstart = p;
+    while (*p != '\0' && *p != '.') ++p;
+    const size_t llen = static_cast<size_t>(p - lstart);
+    if (llen == 0 || llen > 63 || qlen + 1 + llen + 5 > sizeof(query)) {
+      return false;
+    }
+    query[qlen++] = static_cast<uint8_t>(llen);
+    for (size_t i = 0; i < llen; ++i) {
+      query[qlen++] = static_cast<uint8_t>(lstart[i]);
+    }
+    if (*p == '.') ++p;
+  }
+  query[qlen++] = 0x00;  // root label
+  query[qlen++] = 0x00;
+  query[qlen++] = 0x01;  // QTYPE = A
+  query[qlen++] = 0x00;
+  query[qlen++] = 0x01;  // QCLASS = IN
+
+  ScopedNetHandle dns_quota;
+  ScopedNetHandle dns_reach;
+  ScopedNetHandle sock;
+  init::NetQuotaSpec qspec{4096, 4096, 1, init::NET_RIGHT_PAY, 0};
+  dns_quota.handle = net_call<Capability>(init::NET_CALL_QUOTA, s_net_quota,
+                                          bounded(&qspec), s_vm_quota);
+  if (!sealing::is_sealed_as(OType::NetQuota, dns_quota.handle)) return false;
+
+  init::NetReach rspec{};
+  if (!init::parse_reach("10.0.2.3/32:53@49152-65535/udp", &rspec)) return false;
+  dns_reach.handle = net_call<Capability>(init::NET_CALL_DERIVE, s_net_reach,
+                                          bounded(&rspec), init::NET_RIGHT_CLIENT,
+                                          s_vm_quota);
+  if (!sealing::is_sealed_as(OType::NetReach, dns_reach.handle)) return false;
+
+  sock.handle = net_call<Capability>(init::NET_CALL_OPEN, dns_reach.handle,
+                                     dns_quota.handle, uint64_t{0}, s_vm_quota);
+  if (!sealing::is_sealed_as(OType::NetSocket, sock.handle)) return false;
+
+  Capability qcap = capability_and_perms(
+      capability_set_bounds(reinterpret_cast<Capability>(query), qlen),
+      perms::Load);
+  if (net_call(init::NET_CALL_SENDTO, sock.handle, qcap, uint64_t{qlen},
+               uint64_t{DNS_SERVER_IP}, uint64_t{DNS_PORT}) < 0) {
+    return false;
+  }
+
+  alignas(16) uint8_t resp[512];
+  alignas(16) init::NetAddr from{};
+  Capability rcap = capability_set_bounds(reinterpret_cast<Capability>(resp),
+                                          sizeof(resp));
+  const int64_t rlen_i = net_call(init::NET_CALL_RECVFROM, sock.handle, rcap,
+                                  uint64_t{sizeof(resp)}, bounded(&from),
+                                  DNS_TIMEOUT_US);
+  if (rlen_i < 12) return false;
+  const size_t rlen = static_cast<size_t>(rlen_i);
+  const uint16_t r_txid =
+      static_cast<uint16_t>((uint16_t{resp[0]} << 8) | resp[1]);
+  if (r_txid != txid || (resp[2] & 0x80) == 0 || (resp[3] & 0x0f) != 0) {
+    return false;
+  }
+  const uint16_t qdcount =
+      static_cast<uint16_t>((uint16_t{resp[4]} << 8) | resp[5]);
+  const uint16_t ancount =
+      static_cast<uint16_t>((uint16_t{resp[6]} << 8) | resp[7]);
+
+  auto skip_name = [&](size_t off, size_t* next) -> bool {
+    size_t steps = 0;
+    while (off < rlen && steps++ < 128) {
+      const uint8_t b = resp[off];
+      if (b == 0) {
+        *next = off + 1;
+        return true;
+      }
+      if ((b & 0xc0) == 0xc0) {
+        if (off + 2 > rlen) return false;
+        *next = off + 2;
+        return true;
+      }
+      if ((b & 0xc0) != 0) return false;
+      off += 1 + static_cast<size_t>(b);
+    }
+    return false;
+  };
+
+  size_t off = 12;
+  for (uint16_t i = 0; i < qdcount; ++i) {
+    if (!skip_name(off, &off) || off + 4 > rlen) return false;
+    off += 4;
+  }
+  for (uint16_t i = 0; i < ancount; ++i) {
+    if (!skip_name(off, &off) || off + 10 > rlen) return false;
+    const uint16_t rtype =
+        static_cast<uint16_t>((uint16_t{resp[off]} << 8) | resp[off + 1]);
+    const uint16_t rclass =
+        static_cast<uint16_t>((uint16_t{resp[off + 2]} << 8) | resp[off + 3]);
+    const uint16_t rdlen =
+        static_cast<uint16_t>((uint16_t{resp[off + 8]} << 8) | resp[off + 9]);
+    off += 10;
+    if (off + rdlen > rlen) return false;
+    if (rtype == 1 && rclass == 1 && rdlen == 4) {
+      const uint32_t ip = (uint32_t{resp[off]} << 24) |
+                          (uint32_t{resp[off + 1]} << 16) |
+                          (uint32_t{resp[off + 2]} << 8) |
+                          uint32_t{resp[off + 3]};
+      if (ip != 0) {
+        *out_ip = ip;
+        return true;
+      }
+    }
+    off += rdlen;
+  }
+  return false;
 }
 
 bool run_available() {
@@ -1523,18 +2039,77 @@ void cmd_run(char* line) {
   char* rest = nullptr;
   const char* name = first_word(line, &rest);
   if (*name == '\0') {
-    out("[shell]    usage: run <prog> [<request>=<path> ...] [args]\n");
+    out("[shell]    usage: run <prog> [<request>=<path>[:r|:a|:ra|:rw] ...] [args]\n");
     return;
   }
   launch::Pick picks[PICKS_MAX];
   ScopedHandle handles[PICKS_MAX];
   ScopedNetHandle net_handles[PICKS_MAX];
+  ScopedNetHandle http_quotas[PICKS_MAX];
+  ScopedHttpHandle http_handles[PICKS_MAX];  // destroyed before http_quotas!
   size_t pick_count = 0;
+  s_grant_deny_path[0] = '\0';
   for (; pick_count < PICKS_MAX && is_pick(rest); ++pick_count) {
     char* request = first_word(rest, &rest);
     char* path = nullptr;
-    split_pick(request, &path);
-    if (str_eq(request, "net") && s_net_ready) {
+    uint32_t rights = init::FS_ALL;
+    split_pick(request, &path, &rights);
+    const bool is_http_url =
+        path[0] == 'h' && path[1] == 't' && path[2] == 't' && path[3] == 'p' &&
+        path[4] == ':' && path[5] == '/' && path[6] == '/';
+    if (is_http_url) {
+      if (!s_http_ready || !s_net_ready) {
+        out("[shell]    http or net service unavailable\n");
+        return;
+      }
+      alignas(16) init::HttpEndpointSpec spec;
+      zero_mem(&spec, sizeof(spec));
+      uint16_t port = 80;
+      uint32_t methods = init::HTTP_METHOD_GET;
+      if (!parse_http_pick(path, spec.host, sizeof(spec.host), &port,
+                           spec.path_prefix, sizeof(spec.path_prefix),
+                           &methods)) {
+        out("[shell]    bad http endpoint (use http://<host>[:<port>][/<prefix>][:<methods>]): ");
+        out(path);
+        out("\n");
+        return;
+      }
+      uint32_t ip = 0;
+      if (!dns_resolve_a(spec.host, &ip)) {
+        out("[shell]    could not resolve host: ");
+        out(spec.host);
+        out("\n");
+        return;
+      }
+      init::NetQuotaSpec qspec{64 * 1024, 512 * 1024, 4, init::NET_RIGHT_PAY, 0};
+      http_quotas[pick_count].handle = net_call<Capability>(
+          init::NET_CALL_QUOTA, s_net_quota, bounded(&qspec), s_vm_quota);
+      if (!sealing::is_sealed_as(OType::NetQuota, http_quotas[pick_count].handle)) {
+        out("[shell]    http net quota refused\n");
+        return;
+      }
+      spec.ip = ip;
+      spec.port = port;
+      spec.methods = methods;
+      spec.rights = init::HTTP_RIGHT_ALL;  // launch::open_http_handle strips DERIVE
+      spec.max_req_bytes =
+          (methods & (init::HTTP_METHOD_POST | init::HTTP_METHOD_PUT)) != 0
+              ? static_cast<uint32_t>(init::HTTP_REQ_BODY_MAX)
+              : 0;
+      spec.max_resp_bytes = static_cast<uint32_t>(init::HTTP_RESP_BODY_MAX);
+      http_handles[pick_count].handle = http_call<Capability>(
+          init::HTTP_CALL_ENDPOINT, s_net_reach, http_quotas[pick_count].handle,
+          bounded(&spec), nullptr, s_vm_quota);
+      if (!sealing::is_sealed_as(OType::SealedObject,
+                                 http_handles[pick_count].handle)) {
+        out("[shell]    http endpoint refused: ");
+        out(launch::http_status_name(
+            init::cap_error(http_handles[pick_count].handle, init::HTTP_INVALID)));
+        out("\n");
+        return;
+      }
+      picks[pick_count] = launch::Pick{request, http_handles[pick_count].handle};
+    } else if (str_eq(request, "net") && s_net_ready) {
       init::NetReach nr{};
       if (!init::parse_reach(path, &nr)) {
         out("[shell]    bad network reach: ");
@@ -1554,16 +2129,34 @@ void cmd_run(char* line) {
       picks[pick_count] = launch::Pick{request, net_handles[pick_count].handle};
     } else {
       const int64_t status =
-          open_path(path, init::FS_ALL, &handles[pick_count].handle);
+          open_path(path, rights, &handles[pick_count].handle);
       if (status != init::FS_OK) {
         fs_fail(path, status);
         return;
+      }
+      if (str_eq(request, "model")) {
+        const char* rel = path;
+        const char* dummy = nullptr;
+        if (resolve(path, &dummy) == s_roots[ROOT_HOME].handle && dummy != nullptr) {
+          rel = dummy;
+        }
+        size_t k = 0;
+        while (k + 1 < sizeof(s_grant_deny_path) && rel[k] != '\0') {
+          s_grant_deny_path[k] = rel[k];
+          ++k;
+        }
+        s_grant_deny_path[k] = '\0';
       }
       picks[pick_count] = launch::Pick{request, handles[pick_count].handle};
     }
   }
   int64_t exit_status = launch::NOT_RUN;
-  launch::run(s_starter, name, picks, pick_count, rest, &exit_status);
+  s_grant_slot = &launch::s_slot;
+  if (launch::start(s_starter, launch::s_slot, name, picks, pick_count, rest)) {
+    launch::finish(s_starter, launch::s_slot, &exit_status);
+  }
+  s_grant_slot = nullptr;
+  s_grant_deny_path[0] = '\0';
 }
 
 void cmd_link(char* args) {
@@ -1574,13 +2167,14 @@ void cmd_link(char* args) {
   const char* program = first_word(args, &rest);
   char* request = first_word(rest, &rest);
   char* path = nullptr;
-  if (*program == '\0' || !split_pick(request, &path)) {
-    out("[shell]    usage: link <prog> <request>=<path>\n");
+  uint32_t rights = init::FS_ALL;
+  if (*program == '\0' || !split_pick(request, &path, &rights)) {
+    out("[shell]    usage: link <prog> <request>=<path>[:r|:a|:ra|:rw]\n");
     return;
   }
   ScopedHandle target;
   int64_t status =
-      open_path(path, init::FS_ALL | init::FS_LINK, &target.handle);
+      open_path(path, rights | init::FS_LINK, &target.handle);
   if (status == init::FS_OK) {
     status = launch::link(s_starter, program, request, target.handle);
   }
@@ -1635,10 +2229,10 @@ void print_help() {
       "  net        the network reach and quota: used and limit\n"
       "  nettest    network quota/handle separation and isolation self-test\n"
       "  httptest [port]  sealed HTTP handle & credential isolation test\n"
-      "  run <prog> [<request>=<path|reach> ...] [args]\n"
+      "  run <prog> [<request>=<path|reach|http://url>[:r|:a|:ra|:rw] ...] [args]\n"
       "             run a program with its own /apps/<id>/own and quota <id>,\n"
-      "             its links, and each <path> as <request> for this run\n"
-      "  link <prog> <request>=<path>  give it <path> as <request> for good\n"
+      "             its links, and each picked file/dir, net reach, or http endpoint\n"
+      "  link <prog> <request>=<path>[:r|:a|:ra|:rw]  give it <path> for good\n"
       "  unlink <prog> <request>       take that back\n"
       "  pagetest [fill <MiB>]  paging self-test\n"
       "  sealtest   compartment-minted sealing self-test (the sealer service)\n"
@@ -1646,6 +2240,9 @@ void print_help() {
       "  heapstress [N] [shared] [SCALE] [ITER]\n"
       "             N instances of mstress.bin at once, each with its own heap\n"
       "             or all sharing one heap and transfer array (N: 1..8)\n"
+      "  fpstress [N] [ROUNDS]\n"
+      "             N instances of fptest.bin at once: floating-point registers\n"
+      "             across compartment calls and preemption (N: 1..8)\n"
       "  shutdown   power the machine off\n");
 }
 
@@ -1894,6 +2491,58 @@ void cmd_heapstress(char* line) {
     summary.dec(contended);
   }
   summary.str("\n");
+  out(summary.buf);
+}
+
+// fpstress [N] [ROUNDS]: N instances of `fptest.bin` at once, each a thread
+// that computes in floating point and is preempted by the others
+// (external/apps/fptest.cpp; asm_macros.h, FLOATING POINT).
+void cmd_fpstress(char* line) {
+  if (!run_available()) {
+    return;
+  }
+  char* rest = line;
+  const char* first = first_word(rest, &rest);
+  const char* second = first_word(rest, &rest);
+  const size_t n = *first == '\0' ? 4
+                                   : static_cast<size_t>(launch::parse_number(first));
+  if (n == 0 || n > STRESS_MAX || (*first != '\0' && (*first < '0' || *first > '9'))) {
+    out("[fpstress] usage: fpstress [N] [ROUNDS], N 1..8\n");
+    return;
+  }
+  for (size_t k = 0; k < STRESS_MAX; ++k) {
+    s_stress_status[k] = launch::NOT_RUN;
+    s_stress_started[k] = false;
+  }
+  const uint64_t began = now_us();
+  s_starter.budget_us = STRESS_BUDGET_US / static_cast<uint32_t>(n);
+  for (size_t k = 0; k < n; ++k) {
+    LineBuffer args;  // "-w <worker> [ROUNDS]"
+    args.str("-w ");
+    args.dec(k);
+    if (*second != '\0') {
+      args.put(' ');
+      args.str(second);
+    }
+    s_stress_started[k] = launch::start(s_starter, s_stress_slots[k],
+                                        "fptest.bin", nullptr, 0, args.buf);
+  }
+  s_starter.budget_us = 0;
+  size_t passed = 0;
+  for (size_t k = 0; k < n; ++k) {
+    if (s_stress_started[k]) {
+      launch::finish(s_starter, s_stress_slots[k], &s_stress_status[k]);
+      passed += s_stress_status[k] == 0 ? 1 : 0;
+    }
+  }
+  LineBuffer summary;
+  summary.str(passed == n ? "[fpstress] OK: " : "[fpstress] FAILED: ");
+  summary.dec(passed);
+  summary.str(" of ");
+  summary.dec(n);
+  summary.str(" passed, ");
+  summary.dec((now_us() - began) / 1000);
+  summary.str(" ms\n");
   out(summary.buf);
 }
 
@@ -2335,6 +2984,8 @@ bool execute(char* line) {
     cmd_nettest();
   } else if (str_eq(cmd, "httptest")) {
     cmd_httptest(rest);
+  } else if (str_eq(cmd, "nputest")) {
+    cmd_nputest();
   } else if (str_eq(cmd, "quotatest")) {
     cmd_quotatest();
   } else if (str_eq(cmd, "run")) {
@@ -2347,6 +2998,8 @@ bool execute(char* line) {
     cmd_sealtest();
   } else if (str_eq(cmd, "heapstress")) {
     cmd_heapstress(rest);
+  } else if (str_eq(cmd, "fpstress")) {
+    cmd_fpstress(rest);
   } else if (str_eq(cmd, "pagetest")) {
     cmd_pagetest(rest);
   } else if (str_eq(cmd, "shutdown")) {
@@ -2440,6 +3093,337 @@ void console_loop() {
 }  // namespace
 
 SIGNETOS_DEFAULT_FAULT_HANDLER("shell")
+
+// Interactive single-file powerbox (`fs.grant`, user/abi.hpp). Runs on the
+// calling program's thread inside the shell compartment while the shell's own
+// thread is waiting in `launch::finish`. Resolves strictly under `/home`,
+// asks the console user before checking or opening anything (default deny,
+// optional downgrade to read-only), refuses directories and the program's
+// `model` pick, and records every granted handle on `s_grant_slot` so
+// `launch::finish` closes it when the program exits.
+extern "C" Capability fs_grant_entry(Capability path_cap, uint32_t rights) {
+  if (__atomic_exchange_n(&s_grant_busy, 1u, __ATOMIC_ACQUIRE) != 0) {
+    return init::status_cap(init::FS_BUSY);
+  }
+  struct BusyGuard {
+    ~BusyGuard() { __atomic_store_n(&s_grant_busy, 0u, __ATOMIC_RELEASE); }
+  } guard;
+
+  launch::Slot* const slot = s_grant_slot;
+  if (!s_fs_ready || slot == nullptr ||
+      !sealing::is_sealed_as(OType::QuotaVm, slot->quota) ||
+      !sealing::is_sealed_as(OType::EntryPoint, s_uart_read)) {
+    return init::status_cap(init::FS_PERMISSION);
+  }
+  if (slot->extra_fs_count >= launch::EXTRA_FS_MAX) {
+    return init::status_cap(init::FS_QUOTA);
+  }
+  const uint32_t req_rights = rights & init::FS_ALL;
+  if (req_rights == 0) {
+    return init::status_cap(init::FS_BAD_REQUEST);
+  }
+  if (!capability_is_valid(path_cap) || sealing::is_sealed(path_cap) ||
+      !capability_has_perms(path_cap, perms::Load)) {
+    return init::status_cap(init::FS_BAD_REQUEST);
+  }
+  const uint64_t base = capability_get_base(path_cap);
+  const uint64_t end = base + capability_get_length(path_cap);
+  const uint64_t addr = capability_get_address(path_cap);
+  if (addr < base || addr >= end) {
+    return init::status_cap(init::FS_BAD_REQUEST);
+  }
+  const uint64_t avail = end - addr;
+  const auto* src = reinterpret_cast<const char*>(path_cap);
+  char path[129];
+  size_t len = 0;
+  for (; len < sizeof(path) - 1 && len < avail && src[len] != '\0'; ++len) {
+    const unsigned char c = static_cast<unsigned char>(src[len]);
+    // Printable non-space ASCII only: prevents terminal escape spoofing.
+    if (c <= 0x20 || c >= 0x7f) {
+      return init::status_cap(init::FS_BAD_REQUEST);
+    }
+    path[len] = static_cast<char>(c);
+  }
+  if (len == 0 || (len < avail && src[len] != '\0') || path[0] == '/') {
+    return init::status_cap(init::FS_BAD_REQUEST);
+  }
+  path[len] = '\0';
+  // Reject empty segments, "." and ".." components.
+  for (size_t i = 0; i < len;) {
+    size_t seg = i;
+    while (i < len && path[i] != '/') {
+      ++i;
+    }
+    const size_t slen = i - seg;
+    if (slen == 0 || (slen == 1 && path[seg] == '.') ||
+        (slen == 2 && path[seg] == '.' && path[seg + 1] == '.')) {
+      return init::status_cap(init::FS_BAD_REQUEST);
+    }
+    if (i < len) {
+      ++i;
+      if (i == len) {
+        return init::status_cap(init::FS_BAD_REQUEST);  // trailing '/'
+      }
+    }
+  }
+  if (s_grant_deny_path[0] != '\0' && str_eq(path, s_grant_deny_path)) {
+    out("\n[grant]    refused: ");
+    out(slot->program);
+    out(" may not request its own model file\n");
+    return init::status_cap(init::FS_PERMISSION);
+  }
+
+  // Prompt the human BEFORE looking up the path (no existence oracle).
+  const bool wants_write = (req_rights & (init::FS_ADD | init::FS_CHANGE)) != 0;
+  out("\n[grant]    ");
+  out(slot->program);
+  out(" asks for ");
+  out(wants_write ? ((req_rights & init::FS_CHANGE) != 0 ? "read/write"
+                                                         : "read/append")
+                  : "read-only");
+  out(" access to /home/");
+  out(path);
+  out(wants_write ? "\n[grant]    allow? [y]es / [r]ead-only / [N]o: "
+                  : "\n[grant]    allow? [y/N]: ");
+
+  char choice = '\0';
+  bool done = false;
+  while (!done) {
+    char in[16];
+    const size_t n = read_input(in, sizeof(in));
+    if (n == 0) {
+      return init::status_cap(init::FS_PERMISSION);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const char c = in[i];
+      if (c == '\r' || c == '\n') {
+        out("\n");
+        done = true;
+        break;
+      }
+      if (choice == '\0' && c > 0x20 && c < 0x7f) {
+        choice = c;
+        echo(c);
+      }
+    }
+  }
+
+  uint32_t approved = 0;
+  if (choice == 'y' || choice == 'Y') {
+    approved = req_rights;
+  } else if (wants_write && (choice == 'r' || choice == 'R')) {
+    approved = init::FS_READ;
+  } else {
+    out("[grant]    denied\n");
+    return init::status_cap(init::FS_PERMISSION);
+  }
+
+  Capability handle =
+      fs<Capability>(init::FS_CALL_OPEN, s_roots[ROOT_HOME].handle,
+                     ro_str(path), approved, slot->quota);
+  int64_t status = status_of(handle);
+  if (status == init::FS_NOT_FOUND && (approved & init::FS_ADD) != 0) {
+    // Charge newly created files to the program's own disk quota when it has
+    // one so its writes stay bounded by that quota and can extend the file.
+    Capability payer = s_roots[ROOT_DISK].handle;
+    for (uint32_t i = 0; i < slot->seed_count && i < init::MANIFEST_MAX; ++i) {
+      if (((slot->fs_seeds >> i) & 1) != 0 &&
+          sealing::is_sealed_as(OType::FsQuota, slot->seeds[i])) {
+        init::FsStat qst{};
+        if (fs(init::FS_CALL_STAT, slot->seeds[i], bounded(&qst)) ==
+                init::FS_OK &&
+            (qst.rights & init::FS_ADD) != 0) {
+          payer = slot->seeds[i];
+          break;
+        }
+      }
+    }
+    const Capability created = fs<Capability>(
+        init::FS_CALL_CREATE, s_roots[ROOT_HOME].handle, ro_str(path), payer,
+        0u, s_vm_quota);
+    status = status_of(created);
+    if (status == init::FS_OK) {
+      // Re-open with exact `approved` rights (no FS_LINK) under `slot->quota`.
+      fs(init::FS_CALL_CLOSE, created);
+      handle = fs<Capability>(init::FS_CALL_OPEN, s_roots[ROOT_HOME].handle,
+                              ro_str(path), approved, slot->quota);
+      status = status_of(handle);
+    }
+  }
+  if (status != init::FS_OK) {
+    fs_fail("grant", status);
+    return init::status_cap(status);
+  }
+  if (!sealing::is_sealed_as(OType::FsFile, handle)) {
+    fs(init::FS_CALL_CLOSE, handle);
+    out("[grant]    refused: only single files may be granted on demand\n");
+    return init::status_cap(init::FS_IS_DIR);
+  }
+  slot->extra_fs[slot->extra_fs_count++] = handle;
+  out("[grant]    granted /home/");
+  out(path);
+  out(approved == init::FS_READ ? " (read-only)\n" : " (read/write)\n");
+  return handle;
+}
+
+// Interactive HTTP endpoint powerbox (`http.grant`, user/abi.hpp). Runs on the
+// calling program's thread inside the shell compartment while the shell's own
+// thread is waiting in `launch::finish`. Validates all fields strictly, prompts
+// the console user BEFORE resolving DNS or opening anything (default deny,
+// optional downgrade to GET-only), mints a tightly pinned HttpEndpoint with
+// HTTP_RIGHT_CALL only (no DERIVE) backed by a per-grant NetQuota funded from
+// the program's VM quota, and records both on `s_grant_slot` so `launch::finish`
+// revokes them on exit.
+extern "C" Capability http_grant_entry(Capability req_cap) {
+  if (__atomic_exchange_n(&s_grant_busy, 1u, __ATOMIC_ACQUIRE) != 0) {
+    return init::status_cap(init::HTTP_BUSY);
+  }
+  struct BusyGuard {
+    ~BusyGuard() { __atomic_store_n(&s_grant_busy, 0u, __ATOMIC_RELEASE); }
+  } guard;
+
+  launch::Slot* const slot = s_grant_slot;
+  if (!s_http_ready || !s_net_ready || slot == nullptr ||
+      !sealing::is_sealed_as(OType::QuotaVm, slot->quota) ||
+      !sealing::is_sealed_as(OType::EntryPoint, s_uart_read)) {
+    return init::status_cap(init::HTTP_PERMISSION);
+  }
+  if (slot->extra_http_count >= launch::EXTRA_HTTP_MAX ||
+      slot->extra_net_count >= launch::EXTRA_NET_MAX) {
+    return init::status_cap(init::HTTP_TOO_LARGE);
+  }
+  if (!capability_is_valid(req_cap) || sealing::is_sealed(req_cap) ||
+      !capability_has_perms(req_cap, perms::Load)) {
+    return init::status_cap(init::HTTP_BAD_REQUEST);
+  }
+  const uint64_t base = capability_get_base(req_cap);
+  const uint64_t end = base + capability_get_length(req_cap);
+  const uint64_t addr = capability_get_address(req_cap);
+  if (addr < base || addr > end ||
+      end - addr < sizeof(init::HttpGrantRequest)) {
+    return init::status_cap(init::HTTP_BAD_REQUEST);
+  }
+
+  init::HttpGrantRequest req;
+  zero_mem(&req, sizeof(req));
+  const auto* src = reinterpret_cast<const uint8_t*>(req_cap);
+  auto* dst = reinterpret_cast<uint8_t*>(&req);
+  for (size_t i = 0; i < sizeof(req); ++i) dst[i] = src[i];
+
+  const uint16_t port = req.port == 0 ? uint16_t{80} : req.port;
+  if (req.methods == 0 || (req.methods & ~init::HTTP_METHOD_ALL) != 0 ||
+      !safe_http_host(req.host, sizeof(req.host)) ||
+      !safe_http_prefix(req.path_prefix, sizeof(req.path_prefix))) {
+    return init::status_cap(init::HTTP_BAD_REQUEST);
+  }
+
+  // Prompt the human BEFORE any DNS lookup or network contact (zero oracle).
+  const bool wants_write =
+      (req.methods & (init::HTTP_METHOD_POST | init::HTTP_METHOD_PUT |
+                      init::HTTP_METHOD_DELETE)) != 0;
+  out("\n[grant]    ");
+  out(slot->program);
+  out(" asks for HTTP ");
+  out_http_methods(req.methods);
+  out(" access to http://");
+  out(req.host);
+  if (port != 80) {
+    out_dec(":", port, "");
+  }
+  out(req.path_prefix);
+  out(wants_write ? "\n[grant]    allow? [y]es / [g]et-only / [N]o: "
+                  : "\n[grant]    allow? [y/N]: ");
+
+  char choice = '\0';
+  bool done = false;
+  while (!done) {
+    char in[16];
+    const size_t n = read_input(in, sizeof(in));
+    if (n == 0) {
+      return init::status_cap(init::HTTP_PERMISSION);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const char c = in[i];
+      if (c == '\r' || c == '\n') {
+        out("\n");
+        done = true;
+        break;
+      }
+      if (choice == '\0' && c > 0x20 && c < 0x7f) {
+        choice = c;
+        echo(c);
+      }
+    }
+  }
+
+  uint32_t approved = 0;
+  if (choice == 'y' || choice == 'Y') {
+    approved = req.methods;
+  } else if (wants_write && (choice == 'g' || choice == 'G')) {
+    approved = init::HTTP_METHOD_GET;
+  } else {
+    out("[grant]    denied\n");
+    return init::status_cap(init::HTTP_PERMISSION);
+  }
+
+  uint32_t ip = 0;
+  if (!dns_resolve_a(req.host, &ip)) {
+    out("[grant]    failed: could not resolve host ");
+    out(req.host);
+    out("\n");
+    return init::status_cap(init::HTTP_NET_ERROR);
+  }
+
+  // Bounded per-grant NetQuota funded by the program's own VM quota.
+  init::NetQuotaSpec qspec{64 * 1024, 256 * 1024, 2, init::NET_RIGHT_PAY, 0};
+  Capability grant_quota = net_call<Capability>(
+      init::NET_CALL_QUOTA, s_net_quota, bounded(&qspec), slot->quota);
+  if (!sealing::is_sealed_as(OType::NetQuota, grant_quota)) {
+    out("[grant]    failed: could not allocate net quota\n");
+    return init::status_cap(init::HTTP_NO_MEMORY);
+  }
+
+  alignas(16) init::HttpEndpointSpec spec;
+  zero_mem(&spec, sizeof(spec));
+  spec.ip = ip;
+  spec.port = port;
+  spec.methods = approved;
+  spec.rights = init::HTTP_RIGHT_CALL;  // never grant DERIVE to the app
+  spec.max_req_bytes =
+      (approved & (init::HTTP_METHOD_POST | init::HTTP_METHOD_PUT)) != 0
+          ? 4096u
+          : 0u;
+  spec.max_resp_bytes = 16384u;
+  for (size_t i = 0; i < sizeof(spec.host); ++i) spec.host[i] = req.host[i];
+  for (size_t i = 0; i < sizeof(spec.path_prefix); ++i) {
+    spec.path_prefix[i] = req.path_prefix[i];
+  }
+
+  Capability ep = http_call<Capability>(
+      init::HTTP_CALL_ENDPOINT, s_net_reach, grant_quota, bounded(&spec),
+      nullptr, slot->quota);
+  if (!sealing::is_sealed_as(OType::SealedObject, ep)) {
+    net_call(init::NET_CALL_CLOSE, grant_quota);
+    const int64_t err = init::cap_error(ep, init::HTTP_NET_ERROR);
+    out("[grant]    failed: ");
+    out(launch::http_status_name(err));
+    out("\n");
+    return init::status_cap(err);
+  }
+
+  slot->extra_net[slot->extra_net_count++] = grant_quota;
+  slot->extra_http[slot->extra_http_count++] = ep;
+  out("[grant]    granted http://");
+  out(spec.host);
+  if (port != 80) {
+    out_dec(":", port, "");
+  }
+  out(spec.path_prefix);
+  out(" (");
+  out_http_methods(approved);
+  out(")\n");
+  return ep;
+}
 
 // TODO: This is hacky (multiplexing one-time init vs scheduled thread entry:
 // `init` calls it once with the timebase, and starts the thread with no
@@ -2619,6 +3603,27 @@ extern "C" int64_t compartment_main(Capability arg) {
   }
   size_t service_count = 0;
   s_services[service_count++] = launch::Service{"uart", s_uart};
+  if (sealing::is_sealed_as(OType::EntryPoint, s_uart_read)) {
+    s_services[service_count++] = launch::Service{"uart.read", s_uart_read};
+    const Capability gate_sentry = rw[SLOT_SYS_SENTRY];
+    if (sealing::is_sealed_as(OType::EntryPoint, gate_sentry)) {
+      s_fs_grant = mint_entry(gate_invoke, gate_sentry, self_comp,
+                              reinterpret_cast<const void*>(&fs_grant_entry));
+      if (sealing::is_sealed_as(OType::EntryPoint, s_fs_grant)) {
+        s_services[service_count++] =
+            launch::Service{"fs.grant", s_fs_grant};
+      }
+      if (s_http_ready && s_net_ready) {
+        s_http_grant = mint_entry(
+            gate_invoke, gate_sentry, self_comp,
+            reinterpret_cast<const void*>(&http_grant_entry));
+        if (sealing::is_sealed_as(OType::EntryPoint, s_http_grant)) {
+          s_services[service_count++] =
+              launch::Service{"http.grant", s_http_grant};
+        }
+      }
+    }
+  }
   for (uint32_t i = 0; i < init::FS_CALLS; ++i) {
     s_services[service_count++] =
         launch::Service{init::FS_CALL_NAMES[i], s_fs[i]};
@@ -2638,6 +3643,19 @@ extern "C" int64_t compartment_main(Capability arg) {
   for (uint32_t i = 0; i < init::HTTP_CALLS; ++i) {
     s_services[service_count++] =
         launch::Service{init::HTTP_CALL_NAMES[i], s_http[i]};
+  }
+  s_npu_ready = true;
+  for (uint32_t i = 0; i < init::NPU_CALLS; ++i) {
+    s_npu[i] = lookup_name(gate_invoke, naming_lookup, init::NPU_CALL_NAMES[i]);
+    s_npu_ready =
+        s_npu_ready && sealing::is_sealed_as(OType::EntryPoint, s_npu[i]);
+  }
+  if (s_npu_ready) {
+    // Only `npu.rpc` is offered to apps; `npu.open` and `npu.close` stay
+    // private to the launcher so each app gets one auto-revoked session.
+    s_services[service_count++] =
+        launch::Service{"npu.rpc", s_npu[init::NPU_CALL_RPC]};
+    out("[shell]    npu.* resolved by name (sealed per-session accelerator ready)\n");
   }
   launch::Starter& starter = s_starter;
   starter.invoke = gate_invoke;
@@ -2672,6 +3690,12 @@ extern "C" int64_t compartment_main(Capability arg) {
   }
   starter.net_reach = s_net_reach;
   starter.net_quota = s_net_quota;
+  for (uint32_t i = 0; i < init::HTTP_CALLS; ++i) {
+    starter.http[i] = s_http[i];
+  }
+  for (uint32_t i = 0; i < init::NPU_CALLS; ++i) {
+    starter.npu[i] = s_npu_ready ? s_npu[i] : nullptr;
+  }
   starter.services = s_services;
   starter.service_count = service_count;
   starter.ticks_per_us = s_ticks_per_us;

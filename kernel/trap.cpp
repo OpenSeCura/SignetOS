@@ -51,6 +51,8 @@ static_assert(offsetof(trap::TrapFrame, handler_comp) ==
 static_assert(offsetof(trap::TrapFrame, handler_ca0) ==
               TRAP_FRAME_HANDLER_CA0);
 static_assert(offsetof(trap::TrapFrame, handler_a3) == TRAP_FRAME_HANDLER_A3);
+static_assert(offsetof(trap::TrapFrame, f) == TRAP_FRAME_F0);
+static_assert(offsetof(trap::TrapFrame, fcsr) == TRAP_FRAME_FCSR);
 static_assert(sizeof(trap::TrapFrame) == TRAP_FRAME_SIZE);
 
 }  // namespace

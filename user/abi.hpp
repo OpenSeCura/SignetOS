@@ -196,8 +196,10 @@ inline constexpr const char* HEAP_CALL_NAMES[HEAP_CALLS] = {
 
 // Heaps the service can hold at once.
 constexpr size_t HEAP_MAX_HEAPS = 32;
-// The largest arena `create` takes.
-constexpr uint64_t HEAP_MAX_BYTES = 1ULL << 30;
+// The largest arena `create` takes: room for a program that keeps a small
+// language model in memory (external/apps/gemma.cpp). Below 4 GiB, which is
+// as far as the service's block ids reach (heap.cpp, NODE_CHUNK).
+constexpr uint64_t HEAP_MAX_BYTES = 3ULL << 30;
 // The longest one `wait` sleeps.
 constexpr uint64_t HEAP_WAIT_MAX_US = 100'000;
 
@@ -373,16 +375,21 @@ struct SwapTrailer {
 // for a virtio-net device, in a second arena, for `nic` (below).
 //
 // The arena, as `blk` sees it (`buf`, which starts one page into the arena):
-constexpr size_t   DMA_ARENA_BYTES = 4 * 4096;  // descriptor page + `buf`
+constexpr size_t   DMA_ARENA_BYTES = 0x45000;   // descriptor page + `buf`
 constexpr size_t   DMA_BUF_AVAIL   = 0x0000;    // avail ring (DMA_QUEUE_SIZE)
 constexpr size_t   DMA_BUF_USED    = 0x0100;    // used ring (DMA_QUEUE_SIZE)
 constexpr size_t   DMA_BUF_HEADER  = 0x0ff0;    // request header, 16 B
 constexpr size_t   DMA_BUF_DATA    = 0x1000;    // data, BLK_XFER_BYTES
 constexpr size_t   DMA_BUF_STATUS  = 0x2000;    // status, 1 B
-constexpr uint16_t DMA_QUEUE_SIZE  = 4;
+// The same again for a read of BLK_RUN_BYTES (blk.cpp, RUNS).
+constexpr size_t   DMA_BUF_RUN_HEADER = 0x2ff0;   // request header, 16 B
+constexpr size_t   DMA_BUF_RUN_DATA   = 0x3000;   // data, BLK_RUN_BYTES
+constexpr size_t   DMA_BUF_RUN_STATUS = 0x43000;  // status, 1 B
+constexpr uint16_t DMA_QUEUE_SIZE  = 8;
 // Descriptor chains: what `blk` puts in the avail ring to start a request.
 constexpr uint16_t DMA_CHAIN_READ  = 0;
 constexpr uint16_t DMA_CHAIN_WRITE = 2;
+constexpr uint16_t DMA_CHAIN_READ_RUN = 4;
 // `notify` covers these device registers, offsets from its base.
 constexpr size_t   DMA_NOTIFY_BASE        = 0x050;  // in the device's slot
 constexpr size_t   DMA_NOTIFY_BYTES       = 0x018;
@@ -425,11 +432,111 @@ constexpr uint32_t NIC_FEAT_CSUM       = 1u << 0;  // TX partial checksum offloa
 constexpr uint32_t NIC_FEAT_GUEST_CSUM = 1u << 1;  // RX checksum skip
 constexpr uint32_t NIC_FEAT_TSO4       = 1u << 2;  // TX IPv4 TSO offload
 
+// ----------------------------------------------------------------------------
+// Paravirtualized NPU accelerator (`external/services/npu.cpp`, virtio-serial)
+// ----------------------------------------------------------------------------
+// Fixed-frame 256-byte RPC transport over a single-port virtio-serial device
+// (DEVICE_ID = 3, queues 0=RX and 1=TX). `dma` fixes all descriptors to
+// NPU_MSG_BYTES so `npu` never sees physical addresses or descriptor tables.
+constexpr uint16_t NPU_QUEUE_SIZE   = 16;
+constexpr uint32_t NPU_MSG_BYTES    = 256;
+constexpr uint32_t NPU_TOK_BATCH    = 54;
+constexpr uint32_t NPU_MAX_SESSIONS = 4;
+constexpr uint32_t NPU_WIRE_MAGIC   = 0x55504E53u;  // "SNPU"
+
+constexpr size_t   NPU_DESC_BYTES  = 4096;         // page 0: private to `dma`
+constexpr size_t   NPU_RX_AVAIL    = 0x0000;       // within buf (past page 0)
+constexpr size_t   NPU_RX_USED     = 0x0200;
+constexpr size_t   NPU_TX_AVAIL    = 0x0400;
+constexpr size_t   NPU_TX_USED     = 0x0600;
+constexpr size_t   NPU_RX_SLOTS    = 0x1000;       // 16 x 256 = 4096 B
+constexpr size_t   NPU_TX_SLOTS    = 0x2000;       // 16 x 256 = 4096 B
+constexpr size_t   NPU_BUF_BYTES   = 3 * 4096;
+constexpr size_t   NPU_ARENA_BYTES = NPU_DESC_BYTES + NPU_BUF_BYTES;
+
+constexpr int64_t  NPU_OK          = 0;
+constexpr int64_t  NPU_BAD_REQUEST = -1;
+constexpr int64_t  NPU_NO_DEVICE   = -2;
+constexpr int64_t  NPU_IO_ERROR    = -3;
+constexpr int64_t  NPU_BUSY        = -4;
+constexpr int64_t  NPU_TIMEOUT     = -5;
+constexpr int64_t  NPU_INVALID     = -6;  // forged, wrong-type, or closed session
+constexpr int64_t  NPU_NO_MEMORY   = -7;
+constexpr int64_t  NPU_FULL        = -8;  // all host session slots in use
+
+enum : uint32_t {
+  NPU_CALL_OPEN,
+  NPU_CALL_CLOSE,
+  NPU_CALL_RPC,
+  NPU_CALLS,
+};
+inline constexpr const char* NPU_CALL_NAMES[NPU_CALLS] = {
+    "npu.open", "npu.close", "npu.rpc"};
+
+constexpr uint32_t NPU_OP_PING          = 1;
+constexpr uint32_t NPU_OP_RESET         = 2;
+constexpr uint32_t NPU_OP_PREFILL       = 3;
+constexpr uint32_t NPU_OP_SAMPLE        = 4;
+constexpr uint32_t NPU_OP_STEP          = 5;
+constexpr uint32_t NPU_OP_SESSION_OPEN  = 6;
+constexpr uint32_t NPU_OP_SESSION_CLOSE = 7;
+
+constexpr uint32_t NPU_FLAG_FULL   = 1u << 0;
+
+struct alignas(16) NpuFrame {
+  uint32_t magic;
+  uint32_t op;
+  uint32_t seq;
+  int32_t  status;
+  uint32_t session_id;  // stamped by `npu.cpp` from sealed NpuSession; never caller-trusted
+  uint32_t flags;
+  uint32_t count;
+  uint32_t pos;
+  uint32_t extra;
+  uint32_t pad_;
+  union {
+    uint32_t tokens[NPU_TOK_BATCH];
+    struct {
+      uint64_t file_bytes;
+      uint64_t off_ple;
+      uint32_t vocab;
+      uint32_t dim;
+      uint32_t layers;
+      uint32_t first_shared;
+      uint32_t layer_bits;
+      uint32_t ctx;
+    } ping;
+    struct {
+      uint64_t random;
+      float    temperature;
+      float    top_p;
+      uint32_t top_k;
+      uint32_t pad_;
+    } sample;
+    uint8_t raw[216];
+  };
+};
+static_assert(sizeof(NpuFrame) == NPU_MSG_BYTES);
+
+struct alignas(16) NpuInterface {
+  Capability open;      // out: OType::EntryPoint -> npu_open_entry
+  Capability close;     // out: OType::EntryPoint -> npu_close_entry
+  Capability rpc;       // out: OType::EntryPoint -> npu_rpc_entry
+  Capability buf;       // in: DmaInterface::npu_buf
+  Capability notify;    // in: DmaInterface::npu_notify
+  Capability irq_wait;  // in: sched.irq_wait for this virtio-serial slot
+  uint32_t slot;        // in: virtio-mmio slot index
+  uint32_t pad_;
+  int64_t status;       // out: NPU_OK or NPU_NO_DEVICE
+};
+
 struct alignas(16) DmaInterface {
   Capability buf;           // out: read/write, blk arena past page 0
   Capability notify;        // out: read/write [DMA_NOTIFY_BASE, + BYTES)
   Capability net_buf;       // out: read/write, NIC arena past NET_DESC_BYTES
   Capability net_notify;    // out: NIC's [DMA_NOTIFY_BASE, + BYTES)
+  Capability npu_buf;       // out: read/write, NPU arena past NPU_DESC_BYTES
+  Capability npu_notify;    // out: NPU's [DMA_NOTIFY_BASE, + BYTES)
   uint64_t virtio_slot_bytes;  // in: stride between slots in the window
   uint64_t capacity_sectors;   // out: blk device size
   uint32_t virtio_count;    // in: slots in the window
@@ -441,6 +548,9 @@ struct alignas(16) DmaInterface {
   uint8_t mac[6];           // out: NIC MAC address
   uint8_t pad_[2];
   int64_t net_status;       // out: NIC_OK or NIC_NO_DEVICE
+  uint32_t npu_slot;        // out: NPU virtio-serial slot
+  uint32_t npu_pad_;
+  int64_t npu_status;       // out: NPU_OK or NPU_NO_DEVICE
 };
 
 // ----------------------------------------------------------------------------
@@ -452,13 +562,18 @@ struct alignas(16) DmaInterface {
 //   int64_t  blk.paging_stop() -> BLK_OK   the pager's thread ends
 //   int64_t  blk(Capability block, Capability wake, Capability lock_wait,
 //                Capability lock_wake, Capability irq_wait) [2nd call]
-// Every request is exactly BLK_XFER_BYTES: `count` must be
-// BLK_XFER_BYTES / BLK_SECTOR_BYTES (the descriptor chains are fixed, dma.cpp).
+// A request is exactly BLK_XFER_BYTES: `count` must be BLK_XFER_BYTES /
+// BLK_SECTOR_BYTES (the descriptor chains are fixed, dma.cpp). A read may
+// also be exactly BLK_RUN_BYTES, a run of blocks in one request: what makes
+// reading a large file take one trip to the device per run instead of one per
+// block.
 constexpr uint64_t BLK_SECTOR_BYTES = 512;
 constexpr uint64_t BLK_XFER_BYTES   = 4096;  // per request: the bounce buffer
+constexpr uint64_t BLK_RUN_BYTES    = 256 * 1024;  // or, for a read, this
 
 constexpr int64_t BLK_OK           = 0;
-constexpr int64_t BLK_BAD_REQUEST  = -1;  // bad buffer, or count not one page
+constexpr int64_t BLK_BAD_REQUEST  = -1;  // bad buffer, or a count that is
+                                          // neither of the two
 constexpr int64_t BLK_NO_DEVICE    = -2;  // no virtio-blk device was found
 constexpr int64_t BLK_OUT_OF_RANGE = -3;  // past the end of the device
 constexpr int64_t BLK_IO_ERROR     = -4;  // the device reported an error
@@ -506,6 +621,14 @@ struct alignas(16) BlkInterface {
 //   int64_t    fs.stat(Capability handle, FsStat* out)
 //   int64_t    fs.link(Capability dir, const char* path, Capability target, uint32_t rights, Capability payer)
 //   int64_t    fs.pay(Capability handle, Capability payer)
+//
+// Shell-provided on-demand single-file powerbox (`external/services/shell.cpp`):
+//   Capability fs.grant(const char* path, uint32_t rights) -> FsFile or status_cap(FS_*)
+// Offered only to a foreground program whose manifest asks for "fs.grant".
+// Resolves strictly under /home, asks the console user before checking or
+// opening anything (default deny, optional downgrade to read-only), refuses
+// directories and LINK rights, funds the handle from the program's VM quota,
+// and closes it when the program exits.
 // Errors: status_cap(FS_*), or a negative FS_*. A null `dir` to fs.create
 // makes a temporary, opened through `payer`; it is removed, and `payer`
 // refunded, when the handle fs.create returned is closed, unless it was moved
@@ -980,6 +1103,23 @@ struct alignas(16) HttpStat {
   char path_prefix[HTTP_PREFIX_MAX];
 };
 
+// Shell-provided on-demand HTTP endpoint powerbox (`external/services/shell.cpp`):
+//   Capability http.grant(const HttpGrantRequest* req) -> HttpEndpoint or status_cap(HTTP_*)
+// Offered only to a foreground program whose manifest asks for "http.grant".
+// Validates all fields strictly, prompts the console user BEFORE resolving DNS
+// or minting anything (default deny, optional downgrade to GET-only), pins the
+// sealed HttpEndpoint to the resolved IPv4:port, host, path_prefix, approved
+// methods, HTTP_RIGHT_CALL only (no DERIVE), and a bounded per-grant NetQuota
+// funded from the program's VM quota. Revoked automatically when the program
+// exits.
+struct alignas(16) HttpGrantRequest {
+  uint16_t port;                        // 0 = 80; 1..65535
+  uint16_t pad_;
+  uint32_t methods;                     // non-empty subset of HTTP_METHOD_*
+  char host[HTTP_HOST_MAX];             // IPv4 literal or hostname, NUL-terminated
+  char path_prefix[HTTP_PREFIX_MAX];    // canonical path starting with '/'
+};
+
 enum : uint32_t {
   HTTP_CALL_ENDPOINT,
   HTTP_CALL_DERIVE,
@@ -994,7 +1134,7 @@ inline constexpr const char* HTTP_CALL_NAMES[HTTP_CALLS] = {
 // ----------------------------------------------------------------------------
 // Applications (`external/apps/*.cpp`)
 // ----------------------------------------------------------------------------
-constexpr size_t APP_ARGS_MAX = 64;
+constexpr size_t APP_ARGS_MAX = 256;
 constexpr size_t APP_CAPS_MAX = 2;
 
 struct alignas(16) AppRequest {

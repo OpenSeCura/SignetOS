@@ -74,6 +74,8 @@ struct Starter {
   Capability net[init::NET_CALLS];
   Capability net_reach;  // NetReach: programs' reaches narrow from this
   Capability net_quota;  // NetQuota: programs' network budgets come out of this
+  Capability http[init::HTTP_CALLS];
+  Capability npu[init::NPU_CALLS];
   const Service* services;
   size_t service_count;
   uint64_t ticks_per_us;
@@ -89,18 +91,33 @@ struct Pick {
 constexpr int64_t NOT_RUN = -1;  // a program's status if it never ran
 
 constexpr size_t VM_DEFAULT = 64 * 1024;    // for a manifest asking for 0
-constexpr size_t VM_MAX = 32 * 1024 * 1024;  // the most a program may ask
-constexpr uint64_t DISK_MAX = 1024 * 1024;   // the most a program may ask
+// The most memory a program may ask for. Large enough for a program that
+// holds a small language model's weights (external/apps/gemma.cpp).
+constexpr size_t VM_MAX = 3ULL * 1024 * 1024 * 1024;
+constexpr uint64_t DISK_MAX = 1024 * 1024;  // the most a program may ask
 constexpr uint64_t NET_MAX_BYTES = 512 * 1024 * 1024;
 constexpr uint32_t NET_MAX_SOCKETS = 256;
 constexpr size_t STACK_BYTES = 64 * 1024;
-constexpr uint32_t BUDGET_US = 20'000;  // CPU: at most this per PERIOD_US
+// CPU per PERIOD_US: what a program gets if it asks for none, and the most
+// one may ask for (a QUOTA_SCHED entry in its manifest). The most is what
+// the shell's own node (shell.cpp, SCHED_QUOTA) has to spare, which is more
+// in a build without paging: there is no pager to keep a quarter of the
+// machine for.
+constexpr uint32_t BUDGET_US = 20'000;
+#if defined(SIGNETOS_PAGING)
+constexpr uint32_t BUDGET_MAX_US = 50'000;
+#else
+constexpr uint32_t BUDGET_MAX_US = 75'000;
+#endif
 constexpr uint32_t PERIOD_US = 100'000;
 constexpr uint32_t PERIOD_MIN_US = 1'000;  // the periods a manifest may ask
 constexpr uint32_t PERIOD_MAX_US = 1'000'000;
 constexpr uint64_t POLL_US = 5'000;          // how often to look if it ended
 constexpr size_t ID_MAX = 21;                // a decimal ID and its NUL
 constexpr size_t PROGRAM_NAME_MAX = 64;
+constexpr size_t EXTRA_FS_MAX = 8;           // on-demand fs handles per run
+constexpr size_t EXTRA_HTTP_MAX = 4;         // on-demand http handles per run
+constexpr size_t EXTRA_NET_MAX = 4;          // per-grant NetQuota handles per run
 inline constexpr const char* LIST = "list";  // /apps/list
 inline constexpr const char* OWN = "own";    // /apps/<id>/own
 
@@ -109,10 +126,17 @@ inline constexpr const char* OWN = "own";    // /apps/<id>/own
 // global capability.
 struct Slot {
   Capability seeds[init::MANIFEST_MAX];
-  uint64_t fs_seeds;   // bit i: seeds[i] is an fs handle `finish` closes
-  uint64_t net_seeds;  // bit i: seeds[i] is a net handle `finish` closes
+  Capability extra_fs[EXTRA_FS_MAX];      // opened on demand (fs.grant); closed on finish
+  Capability extra_http[EXTRA_HTTP_MAX];  // opened on demand (http.grant); closed on finish
+  Capability extra_net[EXTRA_NET_MAX];    // NetQuotas backing extra_http; closed after http
+  uint64_t fs_seeds;    // bit i: seeds[i] is an fs handle `finish` closes
+  uint64_t net_seeds;   // bit i: seeds[i] is a net handle `finish` closes
+  uint64_t http_seeds;  // bit i: seeds[i] is an http handle `finish` closes
+  uint64_t npu_seeds;   // bit i: seeds[i] is an npu session `finish` closes
   uint32_t seed_count;
-  uint32_t pad_;
+  uint32_t extra_fs_count;
+  uint32_t extra_http_count;
+  uint32_t extra_net_count;
   init::AppRequest request;
   Capability quota;
   Capability node;
@@ -172,6 +196,48 @@ R fs(const Starter& starter, uint32_t call, A... args) {
 template <typename R = int64_t, typename... A>
 R net(const Starter& starter, uint32_t call, A... args) {
   return invoke<R>(starter.invoke, starter.net[call], args...);
+}
+
+template <typename R = int64_t, typename... A>
+R http(const Starter& starter, uint32_t call, A... args) {
+  return invoke<R>(starter.invoke, starter.http[call], args...);
+}
+
+template <typename R = int64_t, typename... A>
+R npu(const Starter& starter, uint32_t call, A... args) {
+  return invoke<R>(starter.invoke, starter.npu[call], args...);
+}
+
+inline const char* npu_status_name(int64_t status) {
+  switch (status) {
+    case init::NPU_OK: return "OK";
+    case init::NPU_BAD_REQUEST: return "bad request";
+    case init::NPU_NO_DEVICE: return "no NPU device";
+    case init::NPU_IO_ERROR: return "I/O error";
+    case init::NPU_BUSY: return "busy";
+    case init::NPU_TIMEOUT: return "timed out";
+    case init::NPU_INVALID: return "invalid session";
+    case init::NPU_NO_MEMORY: return "out of memory";
+    case init::NPU_FULL: return "too many sessions";
+    default: return "unknown status";
+  }
+}
+
+inline const char* http_status_name(int64_t status) {
+  switch (status) {
+    case init::HTTP_OK: return "OK";
+    case init::HTTP_BAD_REQUEST: return "bad request";
+    case init::HTTP_INVALID: return "invalid handle";
+    case init::HTTP_PERMISSION: return "permission denied";
+    case init::HTTP_METHOD: return "method not allowed";
+    case init::HTTP_PATH: return "path not allowed";
+    case init::HTTP_TOO_LARGE: return "too large";
+    case init::HTTP_NET_ERROR: return "network error";
+    case init::HTTP_NO_MEMORY: return "out of memory";
+    case init::HTTP_BUSY: return "busy";
+    case init::HTTP_BAD_RESPONSE: return "bad response";
+    default: return "unknown status";
+  }
 }
 
 inline const char* net_status_name(int64_t status) {
@@ -675,6 +741,72 @@ inline Capability open_net_handle(const Starter& starter,
                          bounded(&spec), memory_quota);
 }
 
+// Step 3 for an HTTP_ENDPOINT entry, paid for by `memory_quota`.
+// Never ambient: met only when the caller explicitly picked an HttpEndpoint
+// for `entry.name`. Derives a narrowed child handle with HTTP_RIGHT_CALL only
+// (no DERIVE) and methods/size limits intersected with the manifest entry.
+inline Capability open_http_handle(const Starter& starter,
+                                   const init::ManifestEntry& entry,
+                                   Capability memory_quota, const Pick* picks,
+                                   size_t pick_count, const char** source) {
+  Capability picked = nullptr;
+  for (size_t i = 0; i < pick_count; ++i) {
+    if (same_text(picks[i].name, entry.name) &&
+        sealing::is_sealed_as(OType::SealedObject, picks[i].handle)) {
+      picked = picks[i].handle;
+      break;
+    }
+  }
+  if (!capability_is_valid(picked)) {
+    return nullptr;
+  }
+  if (!capability_is_valid(starter.http[init::HTTP_CALL_STAT]) ||
+      !capability_is_valid(starter.http[init::HTTP_CALL_DERIVE])) {
+    return init::status_cap(init::HTTP_INVALID);
+  }
+  alignas(16) init::HttpStat st;
+  for (size_t i = 0; i < sizeof(st); ++i) {
+    reinterpret_cast<volatile uint8_t*>(&st)[i] = 0;
+  }
+  if (http(starter, init::HTTP_CALL_STAT, picked, bounded(&st)) !=
+      init::HTTP_OK) {
+    return init::status_cap(init::HTTP_INVALID);
+  }
+  const uint32_t asked_methods = entry.perms & init::HTTP_METHOD_ALL;
+  const uint32_t methods = st.methods & (asked_methods != 0 ? asked_methods
+                                                            : init::HTTP_METHOD_GET);
+  if (methods == 0) {
+    return init::status_cap(init::HTTP_PERMISSION);
+  }
+  const uint32_t req_cap =
+      entry.amount > init::HTTP_REQ_BODY_MAX
+          ? static_cast<uint32_t>(init::HTTP_REQ_BODY_MAX)
+          : static_cast<uint32_t>(entry.amount);
+  const uint32_t resp_cap =
+      entry.param == 0 || entry.param > init::HTTP_RESP_BODY_MAX
+          ? static_cast<uint32_t>(init::HTTP_RESP_BODY_MAX)
+          : static_cast<uint32_t>(entry.param);
+  alignas(16) init::HttpDeriveSpec dspec;
+  for (size_t i = 0; i < sizeof(dspec); ++i) {
+    reinterpret_cast<volatile uint8_t*>(&dspec)[i] = 0;
+  }
+  dspec.methods = methods;
+  dspec.rights = init::HTTP_RIGHT_CALL;  // never grant DERIVE to the app
+  dspec.max_req_bytes =
+      st.max_req_bytes < req_cap ? st.max_req_bytes : req_cap;
+  if ((methods & (init::HTTP_METHOD_POST | init::HTTP_METHOD_PUT)) == 0) {
+    dspec.max_req_bytes = 0;
+  }
+  dspec.max_resp_bytes =
+      st.max_resp_bytes < resp_cap ? st.max_resp_bytes : resp_cap;
+  dspec.flags = 0;
+  dspec.pad_ = 0;
+  dspec.path_prefix[0] = '\0';  // keep parent's path_prefix
+  *source = "picked";
+  return http<Capability>(starter, init::HTTP_CALL_DERIVE, picked,
+                          bounded(&dspec), memory_quota);
+}
+
 // Step 3: fills `seeds` from the manifest, and `*app_dir` with /apps/<id> if
 // the program has one; it must stay open while the program runs. False if a
 // REQUIRED entry was not met. Prints the grants on one line.
@@ -738,6 +870,15 @@ inline bool fill_seeds(const Starter& starter, const char* program,
       case init::MANIFEST_QUOTA_NET:
         seed = open_net_handle(starter, entry, quota, picks, pick_count, &source);
         break;
+      case init::MANIFEST_HTTP_ENDPOINT:
+        seed = open_http_handle(starter, entry, quota, picks, pick_count, &source);
+        break;
+      case init::MANIFEST_NPU_SESSION:
+        if (sealing::is_sealed_as(OType::EntryPoint,
+                                  starter.npu[init::NPU_CALL_OPEN])) {
+          seed = npu<Capability>(starter, init::NPU_CALL_OPEN, quota);
+        }
+        break;
       case init::MANIFEST_QUOTA_VM:
         seed = quota;
         break;
@@ -761,14 +902,60 @@ inline bool fill_seeds(const Starter& starter, const char* program,
     if (source != nullptr) {
       out(starter, "(");
       out(starter, source);
+      if (capability_is_valid(seed) &&
+          (entry.kind == init::MANIFEST_DIR ||
+           entry.kind == init::MANIFEST_FILE)) {
+        init::FsStat stat{};
+        if (fs(starter, init::FS_CALL_STAT, seed, bounded(&stat)) ==
+            init::FS_OK) {
+          const char granted[] = {
+              ',',
+              (stat.rights & init::FS_READ) != 0 ? 'r' : '-',
+              (stat.rights & init::FS_ADD) != 0 ? 'a' : '-',
+              (stat.rights & init::FS_CHANGE) != 0 ? 'c' : '-',
+              '\0'};
+          out(starter, granted);
+        }
+      } else if (capability_is_valid(seed) &&
+                 entry.kind == init::MANIFEST_HTTP_ENDPOINT) {
+        alignas(16) init::HttpStat hst;
+        for (size_t k = 0; k < sizeof(hst); ++k) {
+          reinterpret_cast<volatile uint8_t*>(&hst)[k] = 0;
+        }
+        if (http(starter, init::HTTP_CALL_STAT, seed, bounded(&hst)) ==
+            init::HTTP_OK) {
+          out(starter, ",");
+          bool first = true;
+          auto m = [&](uint32_t bit, const char* label) {
+            if ((hst.methods & bit) != 0) {
+              if (!first) out(starter, "|");
+              out(starter, label);
+              first = false;
+            }
+          };
+          m(init::HTTP_METHOD_GET, "GET");
+          m(init::HTTP_METHOD_HEAD, "HEAD");
+          m(init::HTTP_METHOD_POST, "POST");
+          m(init::HTTP_METHOD_PUT, "PUT");
+          m(init::HTTP_METHOD_DELETE, "DELETE");
+          out(starter, " http://");
+          out(starter, hst.host);
+          if (hst.port != 80) {
+            out_dec(starter, ":", hst.port, "");
+          }
+          out(starter, hst.path_prefix);
+        }
+      }
       out(starter, ")");
     }
     if (!capability_is_valid(seed)) {
       const int64_t error = init::cap_error(seed, init::FS_OK);
       if (error != init::FS_OK && error != init::FS_NOT_FOUND) {
         out(starter, "(");
-        out(starter, init::manifest_is_net(entry.kind) ? net_status_name(error)
-                                                       : status_name(error));
+        out(starter, init::manifest_is_net(entry.kind)    ? net_status_name(error)
+                     : init::manifest_is_http(entry.kind) ? http_status_name(error)
+                     : init::manifest_is_npu(entry.kind)  ? npu_status_name(error)
+                                                          : status_name(error));
         out(starter, ")");
       }
       const bool required = (entry.flags & init::MANIFEST_REQUIRED) != 0;
@@ -781,14 +968,15 @@ inline bool fill_seeds(const Starter& starter, const char* program,
 }
 
 // A CPU node for the program: what the first QUOTA_SCHED entry of its manifest
-// asks for, held to at most BUDGET_US per PERIOD_US; exactly that if it asks
+// asks for, held to at most BUDGET_MAX_US per PERIOD_US; BUDGET_US if it asks
 // for none (or 0). A starter that sets `budget_us` holds its programs to that
-// instead.
+// instead, whether they ask or not.
 inline Capability cpu_node(const Starter& starter,
                            const init::Manifest& manifest) {
-  const uint64_t most = starter.budget_us != 0 ? starter.budget_us : BUDGET_US;
+  const uint64_t most =
+      starter.budget_us != 0 ? starter.budget_us : BUDGET_MAX_US;
   uint32_t period = PERIOD_US;
-  uint64_t budget = most;
+  uint64_t budget = starter.budget_us != 0 ? starter.budget_us : BUDGET_US;
   for (uint32_t i = 0; i < manifest.count; ++i) {
     const init::ManifestEntry& entry = manifest.entries[i];
     if (entry.kind != init::MANIFEST_QUOTA_SCHED) {
@@ -800,8 +988,10 @@ inline Capability cpu_node(const Starter& starter,
                                              : entry.count;
     }
     const uint64_t max_budget = most * period / PERIOD_US;
-    budget = (entry.amount == 0 || entry.amount > max_budget) ? max_budget
-                                                              : entry.amount;
+    const uint64_t default_budget = budget * period / PERIOD_US;
+    budget = entry.amount == 0           ? default_budget
+             : entry.amount > max_budget ? max_budget
+                                         : entry.amount;
     break;
   }
   init::SchedDeriveRequest request{};
@@ -895,7 +1085,20 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   using FnCompDestroy = decltype(&sys_compartment_destroy);
   slot.fs_seeds = 0;
   slot.net_seeds = 0;
+  slot.http_seeds = 0;
   slot.seed_count = 0;
+  slot.extra_fs_count = 0;
+  slot.extra_http_count = 0;
+  slot.extra_net_count = 0;
+  for (size_t i = 0; i < EXTRA_FS_MAX; ++i) {
+    slot.extra_fs[i] = nullptr;
+  }
+  for (size_t i = 0; i < EXTRA_HTTP_MAX; ++i) {
+    slot.extra_http[i] = nullptr;
+  }
+  for (size_t i = 0; i < EXTRA_NET_MAX; ++i) {
+    slot.extra_net[i] = nullptr;
+  }
   slot.quota = nullptr;
   slot.node = nullptr;
   slot.app_dir = nullptr;
@@ -954,7 +1157,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
                         same_text(entry.name, picks[i].name)) ||
               (entry.kind == init::MANIFEST_NET_REACH &&
                same_text(picks[i].name, "net") &&
-               sealing::is_sealed_as(OType::NetReach, picks[i].handle));
+               sealing::is_sealed_as(OType::NetReach, picks[i].handle)) ||
+              (entry.kind == init::MANIFEST_HTTP_ENDPOINT &&
+               same_text(entry.name, picks[i].name) &&
+               sealing::is_sealed_as(OType::SealedObject, picks[i].handle));
     }
     if (!known) {
       out(starter, "[run]      ");
@@ -1006,6 +1212,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
         slot.fs_seeds |= uint64_t{1} << i;
       } else if (init::manifest_is_net(manifest.entries[i].kind)) {
         slot.net_seeds |= uint64_t{1} << i;
+      } else if (init::manifest_is_http(manifest.entries[i].kind)) {
+        slot.http_seeds |= uint64_t{1} << i;
+      } else if (init::manifest_is_npu(manifest.entries[i].kind)) {
+        slot.npu_seeds |= uint64_t{1} << i;
       }
     }
     ok = fill_seeds(starter, program, manifest, quota, node, picks, pick_count,
@@ -1038,8 +1248,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   }
   release(starter, image);
 
-  // 5. Start its thread.
+  // 5. Start its thread. Record `slot.quota` first so an on-demand broker
+  //    (fs.grant) can fund handles from it as soon as the thread runs.
   if (ok) {
+    slot.quota = quota;
     size_t i = 0;
     for (; i + 1 < init::APP_ARGS_MAX && args[i] != '\0'; ++i) {
       slot.request.args[i] = args[i];
@@ -1052,7 +1264,6 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
     ok = start_thread(starter, entry_point, node, &slot.request);
   }
   if (ok) {
-    slot.quota = quota;
     slot.node = node;
     slot.app_dir = app_dir.handle;
     app_dir.handle = nullptr;
@@ -1061,6 +1272,7 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   }
 
   // Anything built before a refusal goes back here.
+  slot.quota = nullptr;
   for (size_t i = 0; i < init::APP_CAPS_MAX; ++i) {
     slot.request.caps[i] = nullptr;
   }
@@ -1076,6 +1288,18 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
     fs(starter, init::FS_CALL_CLOSE, app_dir.handle);
     app_dir.handle = nullptr;
   }
+  // Close HTTP handles before net handles so NetQuotas stay live while closed.
+  for (uint32_t i = 0; i < slot.seed_count; ++i) {
+    if (((slot.http_seeds >> i) & 1) != 0 &&
+        capability_is_valid(slot.seeds[i])) {
+      http(starter, init::HTTP_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    } else if (((slot.npu_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      npu(starter, init::NPU_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    }
+  }
   for (uint32_t i = 0; i < slot.seed_count; ++i) {
     if (((slot.fs_seeds >> i) & 1) != 0 &&
         capability_is_valid(slot.seeds[i])) {
@@ -1089,6 +1313,8 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   slot.seed_count = 0;
   slot.fs_seeds = 0;
   slot.net_seeds = 0;
+  slot.http_seeds = 0;
+  slot.npu_seeds = 0;
   if (capability_is_valid(quota) &&
       syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
                                     quota) != 0) {
@@ -1120,6 +1346,39 @@ inline bool finish(const Starter& starter, Slot& slot, int64_t* status) {
     fs(starter, init::FS_CALL_CLOSE, slot.app_dir);
     slot.app_dir = nullptr;
   }
+  // Close HTTP endpoints before NetQuotas, and all handles before VM quota.
+  for (uint32_t i = 0; i < slot.extra_http_count && i < EXTRA_HTTP_MAX; ++i) {
+    if (capability_is_valid(slot.extra_http[i])) {
+      http(starter, init::HTTP_CALL_CLOSE, slot.extra_http[i]);
+    }
+    slot.extra_http[i] = nullptr;
+  }
+  slot.extra_http_count = 0;
+  for (uint32_t i = 0; i < slot.seed_count; ++i) {
+    if (((slot.http_seeds >> i) & 1) != 0 &&
+        capability_is_valid(slot.seeds[i])) {
+      http(starter, init::HTTP_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    } else if (((slot.npu_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      npu(starter, init::NPU_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    }
+  }
+  for (uint32_t i = 0; i < slot.extra_net_count && i < EXTRA_NET_MAX; ++i) {
+    if (capability_is_valid(slot.extra_net[i])) {
+      net(starter, init::NET_CALL_CLOSE, slot.extra_net[i]);
+    }
+    slot.extra_net[i] = nullptr;
+  }
+  slot.extra_net_count = 0;
+  for (uint32_t i = 0; i < slot.extra_fs_count && i < EXTRA_FS_MAX; ++i) {
+    if (capability_is_valid(slot.extra_fs[i])) {
+      fs(starter, init::FS_CALL_CLOSE, slot.extra_fs[i]);
+    }
+    slot.extra_fs[i] = nullptr;
+  }
+  slot.extra_fs_count = 0;
   for (uint32_t i = 0; i < slot.seed_count; ++i) {
     if (((slot.fs_seeds >> i) & 1) != 0 &&
         capability_is_valid(slot.seeds[i])) {
@@ -1134,6 +1393,8 @@ inline bool finish(const Starter& starter, Slot& slot, int64_t* status) {
   slot.seed_count = 0;
   slot.fs_seeds = 0;
   slot.net_seeds = 0;
+  slot.http_seeds = 0;
+  slot.npu_seeds = 0;
   if (capability_is_valid(slot.quota)) {
     if (syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
                                       slot.quota) != 0) {

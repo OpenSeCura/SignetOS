@@ -158,8 +158,8 @@ struct Launcher {
   Capability plic_mmio;
   Capability virtio_mmio;
 
-  // The DMA arenas, one per DMA entry of `dma`'s manifest: blk and nic.
-  static constexpr size_t DMA_ARENAS_MAX = 2;
+  // The DMA arenas, one per DMA entry of `dma`'s manifest: blk, nic and npu.
+  static constexpr size_t DMA_ARENAS_MAX = 3;
   Capability dma_arenas[DMA_ARENAS_MAX];
   size_t dma_arena_count;
 
@@ -1124,12 +1124,38 @@ extern "C" int64_t compartment_main(Capability arg) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // The paravirtualized NPU accelerator (`npu`, optional virtio-serial)
+  // -------------------------------------------------------------------------
+  if (dma_if.npu_status == init::NPU_OK) {
+    const Started npu = L.start_file("npu.bin");
+    if (capability_is_valid(npu.sentry)) {
+      init::NpuInterface npu_if;
+      zero_bytes(&npu_if, sizeof(npu_if));
+      const uint32_t source = (dma_if.npu_slot < platform::MAX_VIRTIO_SLOTS)
+                                  ? board.virtio_irq[dma_if.npu_slot]
+                                  : 0;
+      npu_if.buf = dma_if.npu_buf;
+      npu_if.notify = dma_if.npu_notify;
+      npu_if.irq_wait = route_irq(source);
+      npu_if.slot = dma_if.npu_slot;
+      npu_if.status = init::NPU_NO_DEVICE;
+      comp_invoke(npu.sentry, bounded(&npu_if));
+      if (npu_if.status == init::NPU_OK && capability_is_valid(npu_if.open) &&
+          capability_is_valid(npu_if.close) && capability_is_valid(npu_if.rpc)) {
+        publish("npu.open", npu_if.open);
+        publish("npu.close", npu_if.close);
+        publish("npu.rpc", npu_if.rpc);
+      }
+    }
+  }
+
   // =========================================================================
   // 9. `shell`
   // =========================================================================
   // The shell's manifest asks for its own quotas -- the VM it lives on, the
-  // thread memory it and its workers run on, and its CPU bandwidth (half the
-  // machine, 50 ms per 100 ms, interactive, as an ADMIN node so it can
+  // thread memory it and its workers run on, and its CPU bandwidth (most of
+  // the machine, shell.cpp SHELL_BUDGET_US, as an ADMIN node so it can
   // sub-divide it for its own threads) -- the root disk quota, `/home`,
   // `/apps` and read-only `/bin`. `init` exits in a moment and scrubs its own
   // table (step 11), so the shell is their long-lived holder. All of it is

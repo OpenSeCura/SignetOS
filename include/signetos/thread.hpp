@@ -121,7 +121,7 @@ struct alignas(16) ThreadState {
 static_assert(sizeof(ThreadState) == 144,
               "ThreadState is 144 bytes (asm_macros.h, KERNEL-STACK ROOM)");
 
-static_assert(sizeof(ThreadState) + sizeof(trap::TrapFrame) <= 1024,
+static_assert(sizeof(ThreadState) + sizeof(trap::TrapFrame) <= 2048,
               "ThreadState must leave room in the allocation for the kernel "
               "return stack");
 

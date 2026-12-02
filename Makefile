@@ -198,7 +198,7 @@ BOOT_OBJS  = $(patsubst %.cpp,%.o,$(BOOT_SRCS))
 BOOT_ELFS  = $(patsubst %,boot/%.elf,$(BOOT_COMPS))
 BOOT_BINS  = $(patsubst %,boot/%.bin,$(BOOT_COMPS))
 
-EXT_SERVICES     = naming sealer heap sched sweeper nic net http shell
+EXT_SERVICES     = naming sealer heap sched sweeper nic net http npu shell
 EXT_SERVICE_SRCS = $(patsubst %,external/services/%.cpp,$(EXT_SERVICES))
 EXT_SERVICE_OBJS = $(patsubst %.cpp,%.o,$(EXT_SERVICE_SRCS))
 EXT_SERVICE_ELFS = $(patsubst %,external/services/%.elf,$(EXT_SERVICES))
@@ -210,7 +210,7 @@ EXT_SERVICE_BINS = $(patsubst %,external/services/%.bin,$(EXT_SERVICES))
 HEAP_INCLUDES = -Ithird_party/cheriot_allocator -Iuser/heap
 external/services/heap.o: CXXFLAGS += $(HEAP_INCLUDES)
 
-EXT_APPS     = hello logo fault sealtest mstress udp tcp httpd agent
+EXT_APPS     = hello logo fault sealtest mstress fptest udp tcp httpd agent gemma
 EXT_APP_SRCS = $(patsubst %,external/apps/%.cpp,$(EXT_APPS))
 EXT_APP_OBJS = $(patsubst %.cpp,%.o,$(EXT_APP_SRCS))
 EXT_APP_ELFS = $(patsubst %,external/apps/%.elf,$(EXT_APPS))
@@ -220,6 +220,17 @@ EXT_APP_BINS = $(patsubst %,external/apps/%.bin,$(EXT_APPS))
 # third_party/mimalloc_stress: external/apps/mstress.cpp includes it.
 external/apps/mstress.o: CXXFLAGS += -Ithird_party/mimalloc_stress
 
+# gemma.bin runs a Gemma language model (external/apps/gemma.cpp, and the
+# model code in external/apps/gemma/). The compiler calls `memcpy` and
+# `memset` for the structures that code copies and clears, and no compartment
+# has them, so this one is linked with the kernel's (kernel/lib/kstring.cpp,
+# which is freestanding and copies capabilities whole).
+# gemma/matvec4.S and matvec8.S are its multiply kernels for 4-bit and 8-bit weights.
+GEMMA_LIBS = kernel/lib/kstring.o external/apps/gemma/matvec4.o external/apps/gemma/matvec8.o
+external/apps/gemma.o: CXXFLAGS += -DGEMMA_MATVEC4_ASM -DGEMMA_MATVEC8_ASM 
+external/apps/gemma.elf: user/entry.o external/apps/gemma.o $(GEMMA_LIBS) user/compartment.ld
+	$(CXX) $(CXXFLAGS) $(USER_LDFLAGS) user/entry.o external/apps/gemma.o $(GEMMA_LIBS) -o $@
+
 COMP_OBJS = user/entry.o $(BOOT_OBJS) $(EXT_SERVICE_OBJS) $(EXT_APP_OBJS)
 COMP_ELFS = $(BOOT_ELFS) $(EXT_SERVICE_ELFS) $(EXT_APP_ELFS)
 COMP_BINS = $(BOOT_BINS) $(EXT_SERVICE_BINS) $(EXT_APP_BINS)
@@ -228,8 +239,29 @@ COMP_BINS = $(BOOT_BINS) $(EXT_SERVICE_BINS) $(EXT_APP_BINS)
 # carrying the `external/` images. `tools/signetfs.py put` formats it when it
 # is missing or blank and otherwise replaces just those files, so whatever the
 # system wrote on earlier boots survives a rebuild; delete it to start fresh.
-DISK_IMG   = disk.img
-DISK_BYTES = 32M
+DISK_IMG   ?= disk.img
+DISK_BYTES ?= 32M
+
+# GEMMA_MODEL=<file> puts a model file for `run gemma` (external/apps/gemma.cpp;
+# tools/gemma_convert.py makes one) in /home, where the shell can pick it
+# (several files, in quotes, put them all there):
+#
+#   make GEMMA_MODEL=models/gemma-4-e2b-q4.bin PAGING=0 term
+#   SignetOS> run gemma model=gemma-4-e2b-q4.bin
+#
+# The file is some gigabytes, so this is a disk image of its own, large
+# enough for it (GEMMA_DISK_BYTES) and left alone by a plain `make`, and a
+# machine with the memory to load it (MEM). The model is written to the image
+# once: delete the image to put a different one in. PAGING=0 is not needed,
+# but without a pager a program may have 85% of the processor rather than
+# 60% (user/launch.hpp, BUDGET_MAX_US).
+GEMMA_MODEL ?=
+GEMMA_DISK_BYTES ?= 6G
+ifneq ($(GEMMA_MODEL),)
+DISK_IMG   = disk-gemma.img
+DISK_BYTES = $(GEMMA_DISK_BYTES)
+MEM        ?= 4G
+endif
 
 # Swap: a region at the end of disk.img, after the file system, described by
 # the image's last sector (`tools/signetfs.py swap`). Pageable memory goes
@@ -293,6 +325,8 @@ CXX_SRCS = kernel/vm.cpp \
 OBJS = $(patsubst %.S,%.o,$(ASM_SRCS)) $(patsubst %.cpp,%.o,$(CXX_SRCS))
 DEPS = $(OBJS:.o=.d) $(COMP_OBJS:.o=.d)
 
+.DEFAULT_GOAL := all
+
 all: signetos.elf $(DISK_IMG)
 
 # -MMD -MP emits a .d file listing the headers each object depends on, so
@@ -344,9 +378,12 @@ signetos.elf: $(OBJS)
 # `init` loads from it and the programs the shell can run, so it is remade
 # whenever one of them changes. System images go in `/` (only `init` has a
 # handle to it) and programs in `/bin`.
-$(DISK_IMG): $(EXT_SERVICE_BINS) $(EXT_APP_BINS) tools/signetfs.py
+$(DISK_IMG): $(EXT_SERVICE_BINS) $(EXT_APP_BINS) $(GEMMA_MODEL) tools/signetfs.py
 	$(SIGNETFS) put $@ --size $(DISK_BYTES) $(EXT_SERVICE_BINS)
 	$(SIGNETFS) put $@ --dir bin $(EXT_APP_BINS)
+ifneq ($(GEMMA_MODEL),)
+	$(SIGNETFS) put $@ --dir home --keep $(GEMMA_MODEL)
+endif
 	$(SIGNETFS) swap $@ --size $(SWAP_BYTES)
 
 SMP ?= 4
@@ -366,6 +403,7 @@ clean:
 	      boot/*.o boot/*.d boot/*.elf boot/*.bin \
 	      external/services/*.o external/services/*.d external/services/*.elf external/services/*.bin \
 	      external/apps/*.o external/apps/*.d external/apps/*.elf external/apps/*.bin \
+	      external/apps/gemma/*.o external/apps/gemma/*.d \
 	      $(FLAGS_STAMP)
 
 .SECONDARY: $(COMP_OBJS) $(COMP_ELFS) $(COMP_BINS)

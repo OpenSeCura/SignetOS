@@ -843,7 +843,7 @@ filesystem; which is which is a build detail.
 | 6 | `sched` | `OType::QuotaSched`, the PLIC window and the `trap_wait` gate. Init creates the interrupt handler's thread on the scheduler's interrupt entry and installs it (§3.6). |
 | 7 | — | Device interrupts: init routes the UART's and `blk`'s PLIC sources through the scheduler (`irq_route`, init-only) and hands each driver its `irq_wait`; `blk` also gets the scheduler's entries, so it sleeps instead of polling. |
 | 7b | `heap` | Started only once the scheduler and the sweeper (§4.2) run, because it takes freed memory back by revocation. `OType::QuotaHeap` and `OType::HeapAllocation`, the memory and revocation syscalls, and the scheduler's lock and `block` entries. It publishes `heap.*` itself and hands nothing back (§5.7.1). |
-| 8 | `shell` | Per its manifest: its VM quota, a thread-memory quota, a permanent `quota_sched` node (50 ms per 100 ms), `/home` as an ADMIN `quota_disk` (adopting what is already there), and `/bin` as a read-only OP view. Init then creates **the only thread it ever creates**: the shell's, paid from the shell's thread-memory quota and registered under the shell's node. |
+| 8 | `shell` | Per its manifest: its VM quota, a thread-memory quota, a permanent `quota_sched` node (65 ms per 100 ms, or 90 in a build without paging), `/home` as an ADMIN `quota_disk` (adopting what is already there), and `/bin` as a read-only OP view. Init then creates **the only thread it ever creates**: the shell's, paid from the shell's thread-memory quota and registered under the shell's node. |
 | 9 | — | Hand `sched.run` to the kernel, scrub its own syscall entries, and exit. |
 
 ### 3.2 Creating and loading a new compartment
@@ -1490,7 +1490,7 @@ capability returns the status as the address of an untagged capability.
 
 | Entry | Purpose |
 | --- | --- |
-| `heap.create` | Make a heap of the size asked for (rounded up to pages, at most 1 GiB) on a revocable arena paid for by the caller's `QuotaVm`. Returns its root quota, with both rights. |
+| `heap.create` | Make a heap of the size asked for (rounded up to pages, at most 3 GiB) on a revocable arena paid for by the caller's `QuotaVm`. Returns its root quota, with both rights. |
 | `heap.alloc` | `Permit_Load`. Allocate a block, store it through the caller's `out`, and return its allocation handle. Refused at once if the quota cannot pay or the heap has no room. |
 | `heap.free` | Free the block an allocation handle names. |
 | `heap.derive` | `Permit_Store`. Make a child quota with a limit and a subset of the parent's rights. The parent pays at once for the whole limit and the child's node, a block of the heap. |
@@ -1626,8 +1626,8 @@ their parent; there are no directory-entry blocks.
 | Compartment | Role | Notes |
 | --- | --- | --- |
 | `uart` | Console output (`uart`) and input (`uart.read`) | `uart.read` returns what the UART holds, first sleeping in `sched.irq_wait` until it interrupts if it holds nothing. |
-| `dma` | Device setup, once | The only compartment that knows a physical address. Writes queue 0's addresses and a fixed four-entry descriptor table (one 4 KiB read chain, one 4 KiB write chain), negotiates `VERSION_1` only, and keeps status, features, queue select/ready and the queue addresses out of `blk`'s reach. |
-| `blk` | Sector `read` / `write` | Modern virtio-mmio only. Handles **one 4 KiB request at a time** through a bounce buffer in the DMA arena, starting one of `dma`'s two chains. It never sees a physical address and cannot point the device outside the arena. The caller sleeps in `sched.irq_wait` until the device interrupts, with a timeout, and polls when it cannot sleep. |
+| `dma` | Device setup, once | The only compartment that knows a physical address. Writes queue 0's addresses and a fixed six-entry descriptor table (a 4 KiB read chain, a 4 KiB write chain and a 256 KiB read chain), negotiates `VERSION_1` only, and keeps status, features, queue select/ready and the queue addresses out of `blk`'s reach. |
+| `blk` | Sector `read` / `write` | Modern virtio-mmio only. Handles **one request at a time**, 4 KiB or (a read only) a 256 KiB run of blocks, through a bounce buffer in the DMA arena, starting one of `dma`'s three chains. `fs` reads a file's blocks a run at a time where they follow one another on the disk, straight into the caller's buffer. It never sees a physical address and cannot point the device outside the arena. The caller sleeps in `sched.irq_wait` until the device interrupts, with a timeout, and polls when it cannot sleep. |
 | `naming` | `publish` / `lookup` of entry points by name | Currently a fixed-size table with no unpublish and no access control. TODO! |
 | `shell` | Console | Commands: `help`, `ls`, `cat`, `write`, `append`, `mkdir`, `rm`, `df`, `run <prog> [args]`, `heapstress` (§5.7.1), `shutdown`. Input comes from `uart.read`, which sleeps until a key is pressed. |
 
@@ -1640,15 +1640,21 @@ The shell's `run` policy decides what a `/bin` program can get from its
 manifest:
 
 * `SYSCALL`: only `compartment_invoke`.
-* `SERVICE`: `uart`, the `fs.*` entries and the `heap.*` entries (§5.7.1).
+* `SERVICE`: `uart`, `uart.read` (the keyboard: the shell reads nothing while a program runs), the `fs.*` entries and the `heap.*` entries (§5.7.1).
 * `DISK`: a capped sub-node under `/home/<prog>`.
 * `FILE`: files opened under `/home`.
 * A capped amount of memory, which `QUOTA_VM` hands to the program.
 * A capped `quota_sched` node for its thread, which `QUOTA_SCHED` hands to the program.
 * Everything else is refused.
 
-Two programs ship: `hello` (disk sandbox, fs IPC and a `FILE` handle) and
-`logo` (an animation that never yields, which makes it a preemption test).
+Among the programs that ship: `hello` (disk sandbox, fs IPC and a `FILE`
+handle), `logo` (an animation that never yields, which makes it a preemption
+test) and `gemma` (a Gemma 4 language model: `external/apps/gemma.cpp`, and
+README.md for how to run it). `gemma` is why a program may ask for up to
+3 GiB of memory and most of the processor (`user/launch.hpp`, `VM_MAX` and
+`BUDGET_MAX_US`), and it is the only code in the system that computes in
+floating point (`include/signetos/asm_macros.h`, FLOATING POINT, for how the
+switcher and the trap path keep those registers a thread's own).
 
 ### 5.8 `init`'s capability table (what the kernel seeds)
 

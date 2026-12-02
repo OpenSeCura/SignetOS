@@ -34,7 +34,9 @@
  * than a string. `init` makes that call before anybody else exists and before
  * it prints anything, seeds `read` to the shell alone and keeps `irq` to
  * itself. After that first call the handshake is closed for good, so holding
- * the print sentry never turns into the right to read the keyboard. The same
+ * the print sentry never turns into the right to read the keyboard. (The
+ * shell lends `read` to a program whose manifest asks for it, for as long as
+ * the program runs: shell.cpp, `s_services`.) The same
  * call switches the UART's "received data available" interrupt on; until the
  * scheduler routes the source at the PLIC that is a wire nobody listens to.
  *

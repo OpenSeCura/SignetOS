@@ -333,11 +333,13 @@ to prevent the switcher being bypassed.
 2. **Stack slice:** give the callee its own `min_stack` slice directly below the
    caller's, failing if the thread's stack has no room left.
 3. **Scrub & enter:** zero the callee's stack region and all non-argument
-   registers, switch to the callee's capability table (cgp), and jump (keeping
-   interrupt state for user calls, masking interrupts for syscalls).
+   registers, the floating-point ones included, switch to the callee's
+   capability table (cgp), and jump (keeping interrupt state for user calls,
+   masking interrupts for syscalls).
 4. **Return & scrub:** verify the return frame (a forged or replayed return
    kills the thread), **zero the entire stack slice lent to the callee** and all
-   volatile non-return registers, restore the caller's table, and resume.
+   volatile non-return registers, restore the caller's table and callee-saved
+   registers (integer and floating-point), and resume.
 
 ---
 

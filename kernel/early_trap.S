@@ -20,8 +20,9 @@
  * Installed in `mtvecc` by `boot.S` step 8. Everything runs in M-mode and
  * nothing is delegated, so every exception and interrupt arrives here.
  *
- * Saves the interrupted context (all 31 general-purpose capability registers
- * and `mepcc`) into a 640-byte `TrapFrame` on the current hart's kernel stack
+ * Saves the interrupted context (all 31 general-purpose capability registers,
+ * `mepcc`, and the floating-point registers) into a 912-byte `TrapFrame` on
+ * the current hart's kernel stack
  * (`mscratchc`, or `csp` if in boot/host context) without clobbering any
  * register, then calls `__signetos_trap_dispatch`.
  *
@@ -106,6 +107,43 @@ _early_trap_entry:
     csc     ca7, 480(ct0)
     csrr    ct1, mepcc
     csc     ct1, TRAP_FRAME_MEPCC(ct0)
+    /* The floating-point registers and `fcsr` (asm_macros.h, FLOATING
+     * POINT). The kernel computes nothing in them, so they are the
+     * interrupted code's until the frame is resumed. */
+    fsd     ft0, TRAP_FRAME_F0 + 0(ct0)
+    fsd     ft1, TRAP_FRAME_F0 + 8(ct0)
+    fsd     ft2, TRAP_FRAME_F0 + 16(ct0)
+    fsd     ft3, TRAP_FRAME_F0 + 24(ct0)
+    fsd     ft4, TRAP_FRAME_F0 + 32(ct0)
+    fsd     ft5, TRAP_FRAME_F0 + 40(ct0)
+    fsd     ft6, TRAP_FRAME_F0 + 48(ct0)
+    fsd     ft7, TRAP_FRAME_F0 + 56(ct0)
+    fsd     fs0, TRAP_FRAME_F0 + 64(ct0)
+    fsd     fs1, TRAP_FRAME_F0 + 72(ct0)
+    fsd     fa0, TRAP_FRAME_F0 + 80(ct0)
+    fsd     fa1, TRAP_FRAME_F0 + 88(ct0)
+    fsd     fa2, TRAP_FRAME_F0 + 96(ct0)
+    fsd     fa3, TRAP_FRAME_F0 + 104(ct0)
+    fsd     fa4, TRAP_FRAME_F0 + 112(ct0)
+    fsd     fa5, TRAP_FRAME_F0 + 120(ct0)
+    fsd     fa6, TRAP_FRAME_F0 + 128(ct0)
+    fsd     fa7, TRAP_FRAME_F0 + 136(ct0)
+    fsd     fs2, TRAP_FRAME_F0 + 144(ct0)
+    fsd     fs3, TRAP_FRAME_F0 + 152(ct0)
+    fsd     fs4, TRAP_FRAME_F0 + 160(ct0)
+    fsd     fs5, TRAP_FRAME_F0 + 168(ct0)
+    fsd     fs6, TRAP_FRAME_F0 + 176(ct0)
+    fsd     fs7, TRAP_FRAME_F0 + 184(ct0)
+    fsd     fs8, TRAP_FRAME_F0 + 192(ct0)
+    fsd     fs9, TRAP_FRAME_F0 + 200(ct0)
+    fsd     fs10, TRAP_FRAME_F0 + 208(ct0)
+    fsd     fs11, TRAP_FRAME_F0 + 216(ct0)
+    fsd     ft8, TRAP_FRAME_F0 + 224(ct0)
+    fsd     ft9, TRAP_FRAME_F0 + 232(ct0)
+    fsd     ft10, TRAP_FRAME_F0 + 240(ct0)
+    fsd     ft11, TRAP_FRAME_F0 + 248(ct0)
+    frcsr   t1
+    sd      t1, TRAP_FRAME_FCSR(ct0)
     cmv     csp, ct0
 
     /*
@@ -234,7 +272,8 @@ __signetos_resume_trap_frame:
 
 .Ltrap_restore:
     /*
-     * 5. Restore `mepcc` and all 31 GPRs from the `TrapFrame` at `csp`, then
+     * 5. Restore `mepcc`, the floating-point registers and all 31 GPRs from
+     *    the `TrapFrame` at `csp`, then
      *    `mret` (`MIE := MPIE`, mode := MPP). The frame is not wiped: nothing
      *    reads a popped frame (switch.S, POPPED FRAMES ARE NOT WIPED).
      *
@@ -250,6 +289,41 @@ __signetos_resume_trap_frame:
      */
     li      t0, MSTATUS_MPP
     csrs    mstatus, t0
+    /* The floating-point registers and `fcsr` first, while `t0` is free. */
+    ld      t0, TRAP_FRAME_FCSR(csp)
+    fscsr   t0
+    fld     ft0, TRAP_FRAME_F0 + 0(csp)
+    fld     ft1, TRAP_FRAME_F0 + 8(csp)
+    fld     ft2, TRAP_FRAME_F0 + 16(csp)
+    fld     ft3, TRAP_FRAME_F0 + 24(csp)
+    fld     ft4, TRAP_FRAME_F0 + 32(csp)
+    fld     ft5, TRAP_FRAME_F0 + 40(csp)
+    fld     ft6, TRAP_FRAME_F0 + 48(csp)
+    fld     ft7, TRAP_FRAME_F0 + 56(csp)
+    fld     fs0, TRAP_FRAME_F0 + 64(csp)
+    fld     fs1, TRAP_FRAME_F0 + 72(csp)
+    fld     fa0, TRAP_FRAME_F0 + 80(csp)
+    fld     fa1, TRAP_FRAME_F0 + 88(csp)
+    fld     fa2, TRAP_FRAME_F0 + 96(csp)
+    fld     fa3, TRAP_FRAME_F0 + 104(csp)
+    fld     fa4, TRAP_FRAME_F0 + 112(csp)
+    fld     fa5, TRAP_FRAME_F0 + 120(csp)
+    fld     fa6, TRAP_FRAME_F0 + 128(csp)
+    fld     fa7, TRAP_FRAME_F0 + 136(csp)
+    fld     fs2, TRAP_FRAME_F0 + 144(csp)
+    fld     fs3, TRAP_FRAME_F0 + 152(csp)
+    fld     fs4, TRAP_FRAME_F0 + 160(csp)
+    fld     fs5, TRAP_FRAME_F0 + 168(csp)
+    fld     fs6, TRAP_FRAME_F0 + 176(csp)
+    fld     fs7, TRAP_FRAME_F0 + 184(csp)
+    fld     fs8, TRAP_FRAME_F0 + 192(csp)
+    fld     fs9, TRAP_FRAME_F0 + 200(csp)
+    fld     fs10, TRAP_FRAME_F0 + 208(csp)
+    fld     fs11, TRAP_FRAME_F0 + 216(csp)
+    fld     ft8, TRAP_FRAME_F0 + 224(csp)
+    fld     ft9, TRAP_FRAME_F0 + 232(csp)
+    fld     ft10, TRAP_FRAME_F0 + 240(csp)
+    fld     ft11, TRAP_FRAME_F0 + 248(csp)
     clc     ct0, TRAP_FRAME_MEPCC(csp)
     csrw    mepcc, ct0
     caddi   ct0, csp, TRAP_FRAME_SIZE

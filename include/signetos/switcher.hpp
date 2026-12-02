@@ -65,10 +65,15 @@ struct alignas(16) ReturnFrame {
                            //      record's `owner`; null for a kernel entry):
                            //      whose code runs above this frame
                            //      (trap.hpp, WHO FAULTED)
+  uint64_t fs[12];       // 416..504: caller's callee-saved floating-point
+                         //      registers (fs0..fs11), as raw bits
+                         //      (asm_macros.h, FLOATING POINT)
+  uint64_t fcsr;         // 512: caller's rounding mode and flags
+  uint64_t reserved_;    // 520
 };
 
-static_assert(sizeof(ReturnFrame) == 26 * sizeof(Capability),
-              "ReturnFrame must be 26 capability slots (416 bytes)");
+static_assert(sizeof(ReturnFrame) == 33 * sizeof(Capability),
+              "ReturnFrame must be 33 capability slots (528 bytes)");
 
 // Helpers called by the assembly domain switcher (`sys_compartment_invoke`):
 //   - `__signetos_switcher_prepare` validates `handle` and the caller's `csp`,

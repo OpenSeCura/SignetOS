@@ -35,10 +35,19 @@
  *
  * WHY A BOUNCE BUFFER
  *   The device only ever sees the addresses in `dma`'s table, all inside the
- *   arena: one request header, one 4 KiB data buffer and one status byte. A
- *   caller's buffer is copied in or out, so no caller memory is ever exposed
- *   to the device. That is what lets the descriptors be fixed at boot, and
- *   it is also why every request is exactly one 4 KiB page.
+ *   arena: a request header, a data buffer and a status byte. A caller's
+ *   buffer is copied in or out, so no caller memory is ever exposed to the
+ *   device. That is what lets the descriptors be fixed at boot, and it is
+ *   also why a request has a fixed size: one 4 KiB page.
+ *
+ * RUNS
+ *   A page a request makes reading a large file slow: every page is a trip
+ *   to the device and a sleep until it interrupts. So `dma` sets up a second
+ *   header, data buffer and status byte, for a read of BLK_RUN_BYTES (64
+ *   pages) in one request, which `fs` uses where the blocks it wants follow
+ *   one another on the disk. Nothing else changes: the run is bounced like a
+ *   page, under the same lock, into a buffer that must not be pageable
+ *   (PAGING), and writes and the pager stay a page at a time.
  *
  * ONE REQUEST AT A TIME
  *   Every request holds `s_lock`, the scheduler's lock (runtime.hpp, `lock`),
@@ -164,8 +173,8 @@ static_assert(sizeof(BlkReqHeader) == 16);
 static_assert(init::DMA_BUF_AVAIL + sizeof(VirtqAvail) <= init::DMA_BUF_USED);
 static_assert(init::DMA_BUF_USED + sizeof(VirtqUsed) <= init::DMA_BUF_HEADER);
 
-// What `buf` must cover: up to the status byte.
-constexpr size_t BUF_MIN = init::DMA_BUF_STATUS + 1;
+// What `buf` must cover: up to the last status byte.
+constexpr size_t BUF_MIN = init::DMA_BUF_RUN_STATUS + 1;
 
 // --- state -----------------------------------------------------------------------
 Capability s_gate_invoke = nullptr;
@@ -226,28 +235,56 @@ volatile VirtqAvail* avail() {
 volatile VirtqUsed* used() {
   return reinterpret_cast<volatile VirtqUsed*>(s_buf + init::DMA_BUF_USED);
 }
-volatile BlkReqHeader* header() {
-  return reinterpret_cast<volatile BlkReqHeader*>(s_buf + init::DMA_BUF_HEADER);
+// The header, status byte and data of a request: a page's, or a run's
+// (RUNS).
+volatile BlkReqHeader* header(bool run) {
+  return reinterpret_cast<volatile BlkReqHeader*>(
+      s_buf + (run ? init::DMA_BUF_RUN_HEADER : init::DMA_BUF_HEADER));
 }
-volatile uint8_t* status_byte() { return s_buf + init::DMA_BUF_STATUS; }
-uint8_t* data() { return s_buf + init::DMA_BUF_DATA; }
+volatile uint8_t* status_byte(bool run) {
+  return s_buf + (run ? init::DMA_BUF_RUN_STATUS : init::DMA_BUF_STATUS);
+}
+uint8_t* data(bool run = false) {
+  return s_buf + (run ? init::DMA_BUF_RUN_DATA : init::DMA_BUF_DATA);
+}
+
+// Copies `bytes` between a caller's buffer and the bounce buffer: eight at a
+// time where both are aligned for that, as they nearly always are. Plain
+// data: neither side of a request holds a capability.
+void copy(uint8_t* to, const uint8_t* from, uint64_t bytes) {
+  using Word = uint64_t __attribute__((may_alias));
+  uint64_t done = 0;
+  if (((__builtin_cheri_address_get(to) | __builtin_cheri_address_get(from)) &
+       (sizeof(Word) - 1)) == 0) {
+    auto* to_words = reinterpret_cast<Word*>(to);
+    const auto* from_words = reinterpret_cast<const Word*>(from);
+    for (uint64_t i = 0; i < bytes / sizeof(Word); ++i) {
+      to_words[i] = from_words[i];
+    }
+    done = bytes - bytes % sizeof(Word);
+  }
+  for (; done < bytes; ++done) {
+    to[done] = from[done];
+  }
+}
 
 // Submits one request and waits for it. `type` is BLK_T_IN or BLK_T_OUT; the
-// data -- always BLK_XFER_BYTES -- goes through the arena's data buffer, which
-// the caller has filled (OUT) or will drain (IN). Returns BLK_OK or
-// BLK_IO_ERROR.
-int64_t transfer(uint32_t type, uint64_t sector) {
-  volatile BlkReqHeader* h = header();
+// data -- BLK_XFER_BYTES, or for a `run` (a read only) BLK_RUN_BYTES -- goes
+// through that request's data buffer in the arena, which the caller has
+// filled (OUT) or will drain (IN). Returns BLK_OK or BLK_IO_ERROR.
+int64_t transfer(uint32_t type, uint64_t sector, bool run = false) {
+  volatile BlkReqHeader* h = header(run);
   h->type = type;
   h->reserved = 0;
   h->sector = sector;
-  *status_byte() = STATUS_POISON;
+  *status_byte(run) = STATUS_POISON;
 
   volatile VirtqAvail* av = avail();
   const uint16_t idx = av->idx;
   // The descriptors are `dma`'s, fixed: we only say which chain (dma.cpp).
-  const uint16_t chain =
-      type == BLK_T_IN ? init::DMA_CHAIN_READ : init::DMA_CHAIN_WRITE;
+  const uint16_t chain = run ? init::DMA_CHAIN_READ_RUN
+                         : type == BLK_T_IN ? init::DMA_CHAIN_READ
+                                            : init::DMA_CHAIN_WRITE;
   av->ring[idx % QUEUE_SIZE] = chain;
   fence();
   av->idx = static_cast<uint16_t>(idx + 1);
@@ -281,7 +318,7 @@ int64_t transfer(uint32_t type, uint64_t sector) {
                               us->ring[s_last_used % QUEUE_SIZE].len};
   s_last_used = static_cast<uint16_t>(s_last_used + 1);
   fence();
-  if (done.id != chain || *status_byte() != BLK_S_OK) {
+  if (done.id != chain || *status_byte(run) != BLK_S_OK) {
     return init::BLK_IO_ERROR;
   }
   return init::BLK_OK;
@@ -314,9 +351,12 @@ int64_t handle(Capability buf, uint64_t sector, uint64_t count, uint32_t type) {
   if (!s_present) {
     return init::BLK_NO_DEVICE;
   }
-  const uint64_t bytes = init::BLK_XFER_BYTES;
+  // One page, or for a read a run of them (abi.hpp).
+  const bool run = type == BLK_T_IN &&
+                   count == init::BLK_RUN_BYTES / init::BLK_SECTOR_BYTES;
+  const uint64_t bytes = run ? init::BLK_RUN_BYTES : init::BLK_XFER_BYTES;
   if (count * init::BLK_SECTOR_BYTES != bytes) {
-    return init::BLK_BAD_REQUEST;  // one page, always (abi.hpp)
+    return init::BLK_BAD_REQUEST;
   }
   if (sector >= s_capacity || count > s_capacity - sector) {
     return init::BLK_OUT_OF_RANGE;
@@ -339,17 +379,13 @@ int64_t handle(Capability buf, uint64_t sector, uint64_t count, uint32_t type) {
   }
 
   auto* user = reinterpret_cast<uint8_t*>(buf);
-  uint8_t* bounce = data();
+  uint8_t* bounce = data(run);
   if (type == BLK_T_OUT) {
-    for (uint64_t i = 0; i < bytes; ++i) {
-      bounce[i] = user[i];
-    }
+    copy(bounce, user, bytes);
   }
-  const int64_t status = transfer(type, sector);
+  const int64_t status = transfer(type, sector, run);
   if (type == BLK_T_IN && status == init::BLK_OK) {
-    for (uint64_t i = 0; i < bytes; ++i) {
-      user[i] = bounce[i];
-    }
+    copy(user, bounce, bytes);
   }
   unlock(s_gate_invoke, s_lock_wake, &s_lock);
   return status;
@@ -546,7 +582,8 @@ extern "C" int64_t compartment_main(Capability arg0, Capability arg1,
   iface->status = init::BLK_OK;
 
   out_dec("[blk]      virtio-blk online in slot ", s_slot, ": ");
-  out_dec("", s_capacity * init::BLK_SECTOR_BYTES / 1024, " KiB, 4 KiB per request");
+  out_dec("", s_capacity * init::BLK_SECTOR_BYTES / 1024,
+          " KiB, 4 KiB per request (256 KiB for a run read)");
   out_dec(", and ", s_swap_pages * init::BLK_XFER_BYTES / 1024, " KiB of swap\n");
   return iface->status;
 }

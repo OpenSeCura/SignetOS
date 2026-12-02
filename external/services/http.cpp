@@ -320,6 +320,26 @@ const char* method_name(uint32_t m) {
   }
 }
 
+void log_blocked(const char* method, const char* path, size_t path_max,
+                 const char* reason, const char* allowed_prefix = nullptr) {
+  LineBuffer line;
+  line.str("[http]     BLOCKED: ");
+  line.str(method != nullptr ? method : "?");
+  line.put(' ');
+  for (size_t i = 0; i < path_max && i < 48 && path[i] != '\0'; ++i) {
+    const unsigned char c = static_cast<unsigned char>(path[i]);
+    line.put((c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?');
+  }
+  line.str(" (");
+  line.str(reason);
+  if (allowed_prefix != nullptr && allowed_prefix[0] != '\0') {
+    line.put(' ');
+    line.str(allowed_prefix);
+  }
+  line.str(")\n");
+  print(s_invoke, s_uart, line.buf);
+}
+
 // --- Sealing & handle tree --------------------------------------------------
 
 Capability seal_endpoint(Endpoint* ep) {
@@ -471,13 +491,15 @@ size_t find_header_end(const uint8_t* buf, size_t len) {
   return 0;
 }
 
-// Parses status line and optional Content-Length from `buf[0..hdr_end)`.
+// Parses status line, optional Content-Length, and optional
+// Transfer-Encoding: chunked from `buf[0..hdr_end)`.
 bool parse_response_headers(const uint8_t* buf, size_t hdr_end,
                             uint32_t* status_code, bool* has_cl,
-                            uint64_t* content_length) {
+                            uint64_t* content_length, bool* chunked) {
   *status_code = 0;
   *has_cl = false;
   *content_length = 0;
+  *chunked = false;
   if (hdr_end < 12) return false;
   const char* s = reinterpret_cast<const char*>(buf);
   if (s[0] != 'H' || s[1] != 'T' || s[2] != 'T' || s[3] != 'P' ||
@@ -521,11 +543,59 @@ bool parse_response_headers(const uint8_t* buf, size_t hdr_end,
             *content_length = v;
           }
         }
+      } else if (len >= 18 && ieq_n(s + line_start, "transfer-encoding:", 18)) {
+        size_t p = line_start + 18;
+        while (p < line_end && (s[p] == ' ' || s[p] == '\t')) ++p;
+        if (line_end >= p + 7 && ieq_n(s + line_end - 7, "chunked", 7)) {
+          *chunked = true;
+        }
       }
     }
     line_start = line_end + 2;
   }
+  if (*chunked) {
+    *has_cl = false;
+    *content_length = 0;
+  }
   return true;
+}
+
+// Decodes HTTP/1.1 chunked transfer-encoding in place in `buf[0..raw_len)`.
+// Returns false if the chunk framing is malformed or incomplete.
+bool decode_chunked_inplace(uint8_t* buf, size_t raw_len, size_t* out_len) {
+  size_t in = 0;
+  size_t out = 0;
+  for (;;) {
+    if (in >= raw_len) return false;
+    uint64_t sz = 0;
+    size_t digits = 0;
+    while (in < raw_len && is_hex(static_cast<char>(buf[in]))) {
+      sz = (sz << 4) | hex_val(static_cast<char>(buf[in]));
+      if (sz > init::HTTP_RESP_BODY_MAX) return false;
+      ++in;
+      ++digits;
+    }
+    if (digits == 0) return false;
+    // Skip optional chunk extensions up to CRLF.
+    while (in + 1 < raw_len && !(buf[in] == '\r' && buf[in + 1] == '\n')) {
+      if (buf[in] == '\r' || buf[in] == '\n') return false;
+      ++in;
+    }
+    if (in + 1 >= raw_len || buf[in] != '\r' || buf[in + 1] != '\n') {
+      return false;
+    }
+    in += 2;
+    if (sz == 0) {
+      *out_len = out;
+      return true;
+    }
+    if (sz > raw_len - in || in + sz + 2 > raw_len) return false;
+    if (buf[in + sz] != '\r' || buf[in + sz + 1] != '\n') return false;
+    for (size_t i = 0; i < sz; ++i) {
+      buf[out++] = buf[in + i];
+    }
+    in += static_cast<size_t>(sz) + 2;
+  }
 }
 
 // --- Service entry points ---------------------------------------------------
@@ -801,11 +871,14 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
     return init::HTTP_BAD_REQUEST;
   }
   if (!safe_path(req.path, sizeof(req.path), true)) {
-    LockScope locked;
-    if (locked.taken) {
-      Endpoint* ep = unseal_endpoint(ep_cap);
-      if (ep != nullptr && ep->is_open != 0) ep->requests_denied += 1;
+    {
+      LockScope locked;
+      if (locked.taken) {
+        Endpoint* ep = unseal_endpoint(ep_cap);
+        if (ep != nullptr && ep->is_open != 0) ep->requests_denied += 1;
+      }
     }
+    log_blocked(mstr, req.path, sizeof(req.path), "invalid path or traversal");
     return init::HTTP_PATH;
   }
   if (req.req_len > 0 && !buffer_ok(req_body_cap, perms::Load, req.req_len)) {
@@ -820,6 +893,9 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
 
   Endpoint* ep = nullptr;
   int64_t err = init::HTTP_OK;
+  const char* deny_reason = nullptr;
+  char deny_prefix[init::HTTP_PREFIX_MAX];
+  deny_prefix[0] = '\0';
   {
     LockScope locked;
     if (!locked.taken) {
@@ -833,18 +909,23 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
         ep->requests_denied += 1;
         ep = nullptr;
         err = init::HTTP_PERMISSION;
+        deny_reason = "endpoint lacks call right";
       } else if ((req.method & ep->methods) == 0) {
         ep->requests_denied += 1;
         ep = nullptr;
         err = init::HTTP_METHOD;
+        deny_reason = "method not allowed on endpoint";
       } else if (!path_matches_prefix(req.path, ep->path_prefix)) {
         ep->requests_denied += 1;
+        copy_bytes(deny_prefix, ep->path_prefix, sizeof(deny_prefix));
         ep = nullptr;
         err = init::HTTP_PATH;
+        deny_reason = "outside allowed prefix";
       } else if (req.req_len > ep->max_req_bytes) {
         ep->requests_denied += 1;
         ep = nullptr;
         err = init::HTTP_TOO_LARGE;
+        deny_reason = "request body exceeds endpoint limit";
       } else {
         ep->refcount += 1;
         slot->ep_ref = ep;
@@ -862,6 +943,9 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
   }
   if (err != init::HTTP_OK) {
     release_io_slot(slot);
+    if (deny_reason != nullptr) {
+      log_blocked(mstr, req.path, sizeof(req.path), deny_reason, deny_prefix);
+    }
     return err;
   }
 
@@ -872,7 +956,8 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
                append_str(slot->tx, sizeof(slot->tx), &tx_len, req.path) &&
                append_str(slot->tx, sizeof(slot->tx), &tx_len, " HTTP/1.1\r\nHost: ") &&
                append_str(slot->tx, sizeof(slot->tx), &tx_len, slot->host) &&
-               append_str(slot->tx, sizeof(slot->tx), &tx_len, "\r\nConnection: close\r\n");
+               append_str(slot->tx, sizeof(slot->tx), &tx_len,
+                          "\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
   if (built && slot->has_cred != 0) {
     built = append_str(slot->tx, sizeof(slot->tx), &tx_len, slot->cred_header) &&
             append_str(slot->tx, sizeof(slot->tx), &tx_len, "\r\n");
@@ -936,6 +1021,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
   uint32_t status_code = 0;
   bool has_cl = false;
   uint64_t content_length = 0;
+  bool chunked = false;
 
   while (io_err == init::HTTP_OK && rx_len < sizeof(slot->rx)) {
     const size_t avail = sizeof(slot->rx) - rx_len;
@@ -949,7 +1035,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
         hdr_end = find_header_end(slot->rx, rx_len);
         if (hdr_end > 0) {
           if (!parse_response_headers(slot->rx, hdr_end, &status_code, &has_cl,
-                                      &content_length)) {
+                                      &content_length, &chunked)) {
             io_err = init::HTTP_BAD_RESPONSE;
             break;
           }
@@ -965,7 +1051,11 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
       }
       if (hdr_end > 0) {
         const size_t body_got = rx_len - hdr_end;
-        if (body_got > slot->max_resp_bytes) {
+        // Allow small framing headroom for chunked encoding; decoded length
+        // is enforced strictly against slot->max_resp_bytes below.
+        const size_t wire_limit =
+            chunked ? (sizeof(slot->rx) - hdr_end) : slot->max_resp_bytes;
+        if (body_got > wire_limit) {
           io_err = init::HTTP_TOO_LARGE;
           break;
         }
@@ -987,13 +1077,18 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
 
   if (io_err == init::HTTP_OK) {
     size_t body_len = rx_len - hdr_end;
-    if (req.method == init::HTTP_METHOD_HEAD) body_len = 0;
-    else if (has_cl && body_len > content_length) {
+    if (req.method == init::HTTP_METHOD_HEAD) {
+      body_len = 0;
+    } else if (chunked) {
+      if (!decode_chunked_inplace(slot->rx + hdr_end, body_len, &body_len)) {
+        io_err = init::HTTP_BAD_RESPONSE;
+      }
+    } else if (has_cl && body_len > content_length) {
       body_len = static_cast<size_t>(content_length);
     }
-    if (body_len > slot->max_resp_bytes) {
+    if (io_err == init::HTTP_OK && body_len > slot->max_resp_bytes) {
       io_err = init::HTTP_TOO_LARGE;
-    } else {
+    } else if (io_err == init::HTTP_OK) {
       const size_t copy_len =
           body_len < req.resp_cap ? body_len : static_cast<size_t>(req.resp_cap);
       if (copy_len > 0) {

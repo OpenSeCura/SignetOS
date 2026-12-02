@@ -1013,10 +1013,13 @@ Capability alloc_pages(size_t pages, bool revocable, Backing backing) {
   // previous owner left in it. Zeroing runs outside `s_lock` and `frame::s_lock`
   // so other harts are not blocked while large allocations are cleared. A
   // pageable page is zeroed as it gets its frame.
+  // A capability at a time (16 bytes, and its tag): a byte at a time, a
+  // large allocation takes sixteen times as long, and all of it with
+  // interrupts masked.
   if (!pageable) {
-    volatile uint8_t* z = reinterpret_cast<volatile uint8_t*>(c);
-    for (size_t i = 0; i < bytes; ++i) {
-      z[i] = 0;
+    volatile Capability* z = reinterpret_cast<volatile Capability*>(c);
+    for (size_t i = 0; i < bytes / sizeof(Capability); ++i) {
+      z[i] = nullptr;
     }
   }
 

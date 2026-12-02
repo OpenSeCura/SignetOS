@@ -18,9 +18,10 @@
  * dma.cpp - SignetOS DMA Compartment
  *
  * The only compartment that knows physical addresses. Called once by `init`:
- * sets up virtio-blk and virtio-net descriptor tables and offloads, then
- * returns bounded arena and notify views to `blk` and `nic` with no access
- * to descriptor tables or queue address registers.
+ * sets up virtio-blk (including the 256 KiB run-read chain) and virtio-net
+ * descriptor tables and offloads, then returns bounded arena and notify views
+ * to `blk` and `nic` with no access to descriptor tables or queue address
+ * registers.
  */
 
 #include "runtime.hpp"
@@ -32,6 +33,7 @@ namespace {
   M_MMIO_OPT(X, VIRTIO_MMIO, "virtio")                   \
   M_DMA_OPT(X, DMA_ARENA, init::DMA_ARENA_BYTES)         \
   M_DMA_OPT(X, NET_ARENA, init::NET_ARENA_BYTES)         \
+  M_DMA_OPT(X, NPU_ARENA, init::NPU_ARENA_BYTES)         \
   M_SYSCALL(X, SYS_COMP_INVOKE, compartment_invoke)      \
   M_SERVICE(X, UART_SENTRY, "uart")
 SIGNETOS_MANIFEST(DMA_MANIFEST, 64 * 1024)
@@ -59,10 +61,11 @@ constexpr size_t R_QUEUE_DEVICE_HIGH   = 0x0a4;
 constexpr size_t R_CONFIG              = 0x100;
 constexpr size_t SLOT_MIN_BYTES        = R_CONFIG + 12;
 
-constexpr uint32_t MAGIC_VIRT     = 0x74726976;
-constexpr uint32_t VERSION_MODERN = 2;
-constexpr uint32_t DEVICE_ID_NET  = 1;
-constexpr uint32_t DEVICE_ID_BLK  = 2;
+constexpr uint32_t MAGIC_VIRT        = 0x74726976;
+constexpr uint32_t VERSION_MODERN    = 2;
+constexpr uint32_t DEVICE_ID_NET     = 1;
+constexpr uint32_t DEVICE_ID_BLK     = 2;
+constexpr uint32_t DEVICE_ID_CONSOLE = 3;
 
 constexpr uint32_t STATUS_ACKNOWLEDGE = 1;
 constexpr uint32_t STATUS_DRIVER      = 2;
@@ -99,9 +102,18 @@ constexpr size_t HEADER = A_BUF + init::DMA_BUF_HEADER;
 constexpr size_t DATA   = A_BUF + init::DMA_BUF_DATA;
 constexpr size_t STATUS = A_BUF + init::DMA_BUF_STATUS;
 constexpr uint32_t HEADER_BYTES = 16;
-static_assert(HEADER + HEADER_BYTES == DATA && DATA + init::BLK_XFER_BYTES == STATUS);
-static_assert(STATUS < init::DMA_ARENA_BYTES);
-static_assert(init::DMA_CHAIN_READ == 0 && init::DMA_CHAIN_WRITE == 2);
+static_assert(HEADER + HEADER_BYTES == DATA && DATA + init::BLK_XFER_BYTES == STATUS,
+              "a request must be one run of bytes");
+constexpr size_t RUN_HEADER = A_BUF + init::DMA_BUF_RUN_HEADER;
+constexpr size_t RUN_DATA   = A_BUF + init::DMA_BUF_RUN_DATA;
+constexpr size_t RUN_STATUS = A_BUF + init::DMA_BUF_RUN_STATUS;
+static_assert(STATUS < RUN_HEADER && RUN_HEADER + HEADER_BYTES == RUN_DATA &&
+                  RUN_DATA + init::BLK_RUN_BYTES == RUN_STATUS,
+              "a long read must be one run of bytes too, past the short one");
+static_assert(RUN_STATUS < init::DMA_ARENA_BYTES);
+static_assert(init::DMA_CHAIN_READ == 0 && init::DMA_CHAIN_WRITE == 2 &&
+              init::DMA_CHAIN_READ_RUN == 4);
+static_assert(init::DMA_QUEUE_SIZE >= 6, "one slot per descriptor");
 
 constexpr size_t NET_TABLE_BYTES = init::NET_QUEUE_SIZE * sizeof(VirtqDesc);
 static_assert(2 * init::NET_MAX_QUEUES * NET_TABLE_BYTES <= PAGE);
@@ -270,6 +282,8 @@ void setup_blk(init::DmaInterface* iface, Capability window) {
   set_desc(&table[1], pa + DATA, init::BLK_XFER_BYTES + 1, DESC_F_WRITE, 0);
   set_desc(&table[2], pa + HEADER, HEADER_BYTES + init::BLK_XFER_BYTES, DESC_F_NEXT, 3);
   set_desc(&table[3], pa + STATUS, 1, DESC_F_WRITE, 0);
+  set_desc(&table[4], pa + RUN_HEADER, HEADER_BYTES, DESC_F_NEXT, 5);
+  set_desc(&table[5], pa + RUN_DATA, init::BLK_RUN_BYTES + 1, DESC_F_WRITE, 0);
   if (!setup_queue(regs, 0, init::DMA_QUEUE_SIZE, pa,
                    pa + A_BUF + init::DMA_BUF_AVAIL,
                    pa + A_BUF + init::DMA_BUF_USED)) {
@@ -427,6 +441,63 @@ void setup_net(init::DmaInterface* iface, Capability window) {
   out("[dma]      virtio-net queues fixed to the NIC arena\n");
 }
 
+void setup_npu(init::DmaInterface* iface, Capability window) {
+  volatile uint8_t* bytes = nullptr;
+  Capability arena = rw_table()[SLOT_NPU_ARENA];
+  const uint64_t pa = take_arena(arena, init::NPU_ARENA_BYTES, &bytes);
+  if (pa == 0) {
+    return;
+  }
+  uint32_t slot = 0;
+  Capability dev = find_device(window, iface->virtio_slot_bytes,
+                               iface->virtio_count, DEVICE_ID_CONSOLE, &slot);
+  if (!capability_is_valid(dev)) {
+    return;
+  }
+  auto* regs = reinterpret_cast<volatile uint32_t*>(dev);
+  uint32_t lo = 0;
+  // Negotiate single-port mode (F_MULTIPORT = 0): queue 0 = RX, queue 1 = TX.
+  if (!negotiate(regs, 0, &lo)) {
+    out("[dma]      virtio-serial refused initialisation; NPU disabled\n");
+    return;
+  }
+  constexpr size_t NPU_TABLE_BYTES = init::NPU_QUEUE_SIZE * sizeof(VirtqDesc);
+  static_assert(2 * NPU_TABLE_BYTES <= init::NPU_DESC_BYTES);
+  auto* rx_table = reinterpret_cast<volatile VirtqDesc*>(bytes);
+  auto* tx_table = reinterpret_cast<volatile VirtqDesc*>(bytes + NPU_TABLE_BYTES);
+  const size_t buf_off = init::NPU_DESC_BYTES;
+  for (uint16_t i = 0; i < init::NPU_QUEUE_SIZE; ++i) {
+    set_desc(&rx_table[i],
+             pa + buf_off + init::NPU_RX_SLOTS + i * init::NPU_MSG_BYTES,
+             init::NPU_MSG_BYTES, DESC_F_WRITE, 0);
+    set_desc(&tx_table[i],
+             pa + buf_off + init::NPU_TX_SLOTS + i * init::NPU_MSG_BYTES,
+             init::NPU_MSG_BYTES, 0, 0);
+  }
+  if (!setup_queue(regs, 0, init::NPU_QUEUE_SIZE, pa,
+                   pa + buf_off + init::NPU_RX_AVAIL,
+                   pa + buf_off + init::NPU_RX_USED) ||
+      !setup_queue(regs, 1, init::NPU_QUEUE_SIZE, pa + NPU_TABLE_BYTES,
+                   pa + buf_off + init::NPU_TX_AVAIL,
+                   pa + buf_off + init::NPU_TX_USED)) {
+    out("[dma]      virtio-serial queue setup failed; NPU disabled\n");
+    return;
+  }
+  driver_ok(regs);
+  Capability buf = nullptr, notify = nullptr;
+  if (!driver_views(arena, init::NPU_DESC_BYTES, init::NPU_ARENA_BYTES, dev,
+                    &buf, &notify)) {
+    regs[R_STATUS / 4] = STATUS_FAILED;
+    out("[dma]      could not bound views for npu; NPU disabled\n");
+    return;
+  }
+  iface->npu_buf = buf;
+  iface->npu_notify = notify;
+  iface->npu_slot = slot;
+  iface->npu_status = init::NPU_OK;
+  out("[dma]      virtio-serial queues fixed to the NPU arena\n");
+}
+
 }  // namespace
 
 SIGNETOS_DEFAULT_FAULT_HANDLER("dma")
@@ -447,6 +518,8 @@ extern "C" int64_t compartment_main(Capability arg) {
   iface->notify = nullptr;
   iface->net_buf = nullptr;
   iface->net_notify = nullptr;
+  iface->npu_buf = nullptr;
+  iface->npu_notify = nullptr;
   iface->capacity_sectors = 0;
   iface->slot = 0;
   iface->status = init::BLK_NO_DEVICE;
@@ -454,11 +527,14 @@ extern "C" int64_t compartment_main(Capability arg) {
   iface->net_features = 0;
   iface->net_queues = 0;
   iface->net_status = init::NIC_NO_DEVICE;
+  iface->npu_slot = 0;
+  iface->npu_status = init::NPU_NO_DEVICE;
   for (uint8_t& b : iface->mac) b = 0;
 
   const Capability window = rw[SLOT_VIRTIO_MMIO];
   setup_blk(iface, window);
   setup_net(iface, window);
+  setup_npu(iface, window);
   return iface->status;
 }
 

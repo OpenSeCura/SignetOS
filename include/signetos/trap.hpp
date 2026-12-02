@@ -154,10 +154,15 @@ struct alignas(16) TrapFrame {
   Capability handler_ca0;       // 608
   uint64_t handler_a3;          // 624
   uint64_t reserved_;           // 632 (keeps the frame a capability multiple)
+  // The floating-point registers, as raw bits (asm_macros.h, FLOATING
+  // POINT): saved at push and loaded back on resume, like the others.
+  uint64_t f[32];               // 640..888 f0..f31
+  uint64_t fcsr;                // 896
+  uint64_t reserved2_;          // 904
 };
 
-static_assert(sizeof(TrapFrame) == 40 * sizeof(Capability),
-              "TrapFrame must be 37 capabilities and six integers (640 "
+static_assert(sizeof(TrapFrame) == 57 * sizeof(Capability),
+              "TrapFrame must be 37 capabilities and 40 integers (912 "
               "bytes)");
 
 // The fault handler delivered on fault frame `frame` returned INSTALL_CONTEXT

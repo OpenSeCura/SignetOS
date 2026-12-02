@@ -5,3 +5,10 @@
 *.bin
 disk.img
 .build_flags
+
+# Model checkpoints and converted model files (tools/gemma_convert.py)
+models/
+disk-gemma*.img
+tools/gemma_host
+tools/npu_daemon
+tools/__pycache__/

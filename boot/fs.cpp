@@ -49,8 +49,13 @@ namespace {
   M_SERVICE(X, UART_SENTRY, "uart")                  \
   M_SERVICE_OPT(X, BLK_READ, "blk.read")             \
   M_SERVICE_OPT(X, BLK_WRITE, "blk.write")
-// init adds space for the free-block bitmap (init.cpp, step 4).
+// init adds space for the free-block bitmap (init.cpp, step 4). With paging
+// the image has a buffer for a run of blocks (`s_run_buf`).
+#if defined(SIGNETOS_PAGING)
+SIGNETOS_MANIFEST(FS_MANIFEST, 128 * 1024 + ::signetos::init::BLK_RUN_BYTES)
+#else
 SIGNETOS_MANIFEST(FS_MANIFEST, 128 * 1024)
+#endif
 
 // --- On-disk structures -----------------------------------------------------
 
@@ -198,15 +203,33 @@ void out_dec(const char* prefix, uint64_t value, const char* suffix) {
   print_dec(s_gate_invoke, s_uart, prefix, value, suffix);
 }
 
+// Plain data, eight bytes at a time where the memory is aligned for that:
+// a block a byte at a time is most of the cost of reading it.
+using Word = uint64_t __attribute__((may_alias));
+
 void zero_bytes(void* dst, size_t count) {
   auto* p = static_cast<uint8_t*>(dst);
-  for (size_t i = 0; i < count; ++i) p[i] = 0;
+  size_t done = 0;
+  if ((__builtin_cheri_address_get(dst) & (sizeof(Word) - 1)) == 0) {
+    auto* words = static_cast<Word*>(dst);
+    for (size_t i = 0; i < count / sizeof(Word); ++i) words[i] = 0;
+    done = count - count % sizeof(Word);
+  }
+  for (; done < count; ++done) p[done] = 0;
 }
 
 void copy_bytes(void* dst, const void* src, size_t count) {
   auto* to = static_cast<uint8_t*>(dst);
   const auto* from = static_cast<const uint8_t*>(src);
-  for (size_t i = 0; i < count; ++i) to[i] = from[i];
+  size_t done = 0;
+  if (((__builtin_cheri_address_get(dst) | __builtin_cheri_address_get(src)) &
+       (sizeof(Word) - 1)) == 0) {
+    auto* to_words = static_cast<Word*>(dst);
+    const auto* from_words = static_cast<const Word*>(src);
+    for (size_t i = 0; i < count / sizeof(Word); ++i) to_words[i] = from_words[i];
+    done = count - count % sizeof(Word);
+  }
+  for (; done < count; ++done) to[done] = from[done];
 }
 
 uint64_t bytes_left(Capability cap) {
@@ -263,6 +286,39 @@ int64_t blk_io(Capability blk_entry, uint64_t block, void* buf, bool write) {
 int64_t read_block(uint64_t block, void* buf) {
   return blk_io(s_blk_read, block, buf, false);
 }
+
+// RUN_BLOCKS blocks that follow one another on the disk, from `block`, in
+// one request (blk.cpp, RUNS), into `buf`, which must be memory that is
+// never paged: `blk` copies into it holding the lock the pager needs.
+constexpr uint64_t RUN_BLOCKS = init::BLK_RUN_BYTES / BLOCK;
+
+int64_t read_run(uint64_t block, void* buf) {
+  if (!capability_is_valid(s_blk_read)) return init::FS_IO_ERROR;
+  const Capability bounded = capability_set_bounds(
+      reinterpret_cast<Capability>(buf), init::BLK_RUN_BYTES);
+  const int64_t status =
+      invoke<int64_t>(s_gate_invoke, s_blk_read, bounded,
+                      block * SECTORS_PER_BLOCK, RUN_BLOCKS * SECTORS_PER_BLOCK);
+  return status == init::BLK_OK ? init::FS_OK : init::FS_IO_ERROR;
+}
+
+// The same into a caller's buffer. With paging that memory may be pageable
+// (a program's own is, vm.hpp, PAGING), so the run goes through a buffer of
+// `fs`'s, which is not, and is copied on from there, as a single block is.
+// Without paging no memory is pageable, and `blk` copies straight into it.
+#if defined(SIGNETOS_PAGING)
+alignas(16) uint8_t s_run_buf[init::BLK_RUN_BYTES];
+
+int64_t read_run_for_caller(uint64_t block, uint8_t* buf) {
+  TRY(read_run(block, s_run_buf));
+  copy_bytes(buf, s_run_buf, init::BLK_RUN_BYTES);
+  return init::FS_OK;
+}
+#else
+int64_t read_run_for_caller(uint64_t block, uint8_t* buf) {
+  return read_run(block, buf);
+}
+#endif
 
 int64_t write_block(uint64_t block, const void* buf) {
   return blk_io(s_blk_write, block, const_cast<void*>(buf), true);
@@ -1293,9 +1349,21 @@ int64_t copy_data(const Entry& file, uint8_t* buf, uint64_t offset,
     const uint64_t in_block = (offset + done) % BLOCK;
     const uint64_t count = BLOCK - in_block < length - done ? BLOCK - in_block
                                                             : length - done;
-    const uint32_t block =
-        file_block(file, static_cast<uint32_t>((offset + done) / BLOCK));
+    const uint32_t index = static_cast<uint32_t>((offset + done) / BLOCK);
+    const uint32_t block = file_block(file, index);
     if (block == 0) return init::FS_IO_ERROR;
+    // A run of whole blocks that follow one another on the disk is read in
+    // one request.
+    if (!writing && in_block == 0 && length - done >= init::BLK_RUN_BYTES) {
+      bool run = true;
+      for (uint32_t k = 1; run && k < RUN_BLOCKS; ++k) {
+        run = file_block(file, index + k) == block + k;
+      }
+      if (run && read_run_for_caller(block, buf + done) == init::FS_OK) {
+        done += init::BLK_RUN_BYTES;
+        continue;
+      }
+    }
     if (!writing || count < BLOCK) TRY(read_block(block, s_block_buf));
     if (writing) {
       copy_bytes(s_block_buf + in_block, buf + done, count);

@@ -181,6 +181,13 @@ inline void print_manifest_entry(Capability invoke_gate, Capability uart_sentry,
       }
       break;
     }
+    case init::MANIFEST_HTTP_ENDPOINT: {
+      out(" ");
+      out(e.name);
+      break;
+    }
+    case init::MANIFEST_NPU_SESSION:
+      break;
     case init::MANIFEST_ROOT:
     default:
       out(" ");

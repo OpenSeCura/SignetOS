@@ -26,22 +26,25 @@
  *      `CT = 1` sentry a compartment ever holds; every system call is an
  *      `OType::EntryPoint` record (`syscall::gate`) passed to it in `ca0`.
  *
- *      Pushes a `ReturnFrame` (callee-saved registers, the five argument
- *      registers `ca1..ca5`) onto the thread's kernel stack (`mscratchc`),
+ *      Pushes a `ReturnFrame` (callee-saved registers, integer and
+ *      floating-point, and the five argument registers `ca1..ca5`) onto the
+ *      thread's kernel stack (`mscratchc`),
  *      calls `__signetos_switcher_prepare` to resolve the target record and
  *      give the callee its stack slice, then enters it with a `CT = 2`
  *      return sentry in `cra`:
  *
  *        compartment callee   csp = its slice below the caller's,
  *                             cgp = its table, ca0..ca4 = args[0..4], every
- *                             other register scrubbed, caller's MIE restored.
+ *                             other register scrubbed (the floating-point
+ *                             ones too, and `fcsr`), caller's MIE restored.
  *        kernel callee        csp = its slice below the caller's,
  *             (ENTRY_FLAG_TRUSTED)  ca0..ca4 = args[0..4],
  *                             nothing scrubbed, interrupts stay masked.
  *
  *      On return, calls `__signetos_switcher_return` to pop the `ReturnFrame`,
  *      zeroes the callee's stack region, restores the caller's state and
- *      `MIE`, and scrubs all volatile registers (`ct0..ct6`, `ca1..ca7`).
+ *      `MIE`, and scrubs all volatile registers (`ct0..ct6`, `ca1..ca7`,
+ *      `ft0..ft11`, `fa0..fa7`).
  *      `ca0` carries the callee's checked return value, or the `Status` of a
  *      refused call.
  *
@@ -113,7 +116,8 @@ sys_compartment_invoke:
     gctag   t1, ct0
     beqz    t1, .Lno_kernel_stack
     gcbase  t1, ct0
-    addi    t1, t1, RET_FRAME_MIN_FREE
+    li      t3, RET_FRAME_MIN_FREE      /* too large for an `addi` */
+    add     t1, t1, t3
     bltu    t0, t1, .Lno_kernel_stack
 
     /*
@@ -147,6 +151,22 @@ sys_compartment_invoke:
     sd      t2,  RET_FRAME_MSTATUS(ct1)
     sd      zero, RET_FRAME_FLAGS(ct1)
     csc     cnull, RET_FRAME_CALLEE_COMP(ct1) /* set by _prepare if it enters */
+    /* The caller's callee-saved floating-point registers and `fcsr`
+     * (asm_macros.h, FLOATING POINT). */
+    fsd     fs0, RET_FRAME_FS0 + 0(ct1)
+    fsd     fs1, RET_FRAME_FS0 + 8(ct1)
+    fsd     fs2, RET_FRAME_FS0 + 16(ct1)
+    fsd     fs3, RET_FRAME_FS0 + 24(ct1)
+    fsd     fs4, RET_FRAME_FS0 + 32(ct1)
+    fsd     fs5, RET_FRAME_FS0 + 40(ct1)
+    fsd     fs6, RET_FRAME_FS0 + 48(ct1)
+    fsd     fs7, RET_FRAME_FS0 + 56(ct1)
+    fsd     fs8, RET_FRAME_FS0 + 64(ct1)
+    fsd     fs9, RET_FRAME_FS0 + 72(ct1)
+    fsd     fs10, RET_FRAME_FS0 + 80(ct1)
+    fsd     fs11, RET_FRAME_FS0 + 88(ct1)
+    frcsr   t3
+    sd      t3,  RET_FRAME_FCSR(ct1)
     cmv     csp, ct1
 
     /*
@@ -215,6 +235,40 @@ sys_compartment_invoke:
     cmv     ca5, cnull
     cmv     ca6, cnull
     cmv     ca7, cnull
+    /* And the floating-point registers, all of them, and `fcsr`. */
+    fmv.d.x ft0, zero
+    fmv.d.x ft1, zero
+    fmv.d.x ft2, zero
+    fmv.d.x ft3, zero
+    fmv.d.x ft4, zero
+    fmv.d.x ft5, zero
+    fmv.d.x ft6, zero
+    fmv.d.x ft7, zero
+    fmv.d.x fs0, zero
+    fmv.d.x fs1, zero
+    fmv.d.x fa0, zero
+    fmv.d.x fa1, zero
+    fmv.d.x fa2, zero
+    fmv.d.x fa3, zero
+    fmv.d.x fa4, zero
+    fmv.d.x fa5, zero
+    fmv.d.x fa6, zero
+    fmv.d.x fa7, zero
+    fmv.d.x fs2, zero
+    fmv.d.x fs3, zero
+    fmv.d.x fs4, zero
+    fmv.d.x fs5, zero
+    fmv.d.x fs6, zero
+    fmv.d.x fs7, zero
+    fmv.d.x fs8, zero
+    fmv.d.x fs9, zero
+    fmv.d.x fs10, zero
+    fmv.d.x fs11, zero
+    fmv.d.x ft8, zero
+    fmv.d.x ft9, zero
+    fmv.d.x ft10, zero
+    fmv.d.x ft11, zero
+    fscsr   zero
     /* Jump through `cra`: the link replaces the sentry, so no register is
      * left holding it. */
     cmv     cra, ct0
@@ -277,6 +331,20 @@ __signetos_resume_return_frame:
     clc     cs10, 224(ct1)
     clc     cs11, 240(ct1)
     ld      t2,  RET_FRAME_MSTATUS(ct1)
+    ld      t3,  RET_FRAME_FCSR(ct1)
+    fscsr   t3
+    fld     fs0, RET_FRAME_FS0 + 0(ct1)
+    fld     fs1, RET_FRAME_FS0 + 8(ct1)
+    fld     fs2, RET_FRAME_FS0 + 16(ct1)
+    fld     fs3, RET_FRAME_FS0 + 24(ct1)
+    fld     fs4, RET_FRAME_FS0 + 32(ct1)
+    fld     fs5, RET_FRAME_FS0 + 40(ct1)
+    fld     fs6, RET_FRAME_FS0 + 48(ct1)
+    fld     fs7, RET_FRAME_FS0 + 56(ct1)
+    fld     fs8, RET_FRAME_FS0 + 64(ct1)
+    fld     fs9, RET_FRAME_FS0 + 72(ct1)
+    fld     fs10, RET_FRAME_FS0 + 80(ct1)
+    fld     fs11, RET_FRAME_FS0 + 88(ct1)
     clc     ca0, RET_FRAME_ARG0(ct1)
 
     /*
@@ -305,6 +373,26 @@ __signetos_resume_return_frame:
     cmv     ca5, cnull
     cmv     ca6, cnull
     cmv     ca7, cnull
+    fmv.d.x ft0, zero
+    fmv.d.x ft1, zero
+    fmv.d.x ft2, zero
+    fmv.d.x ft3, zero
+    fmv.d.x ft4, zero
+    fmv.d.x ft5, zero
+    fmv.d.x ft6, zero
+    fmv.d.x ft7, zero
+    fmv.d.x fa0, zero
+    fmv.d.x fa1, zero
+    fmv.d.x fa2, zero
+    fmv.d.x fa3, zero
+    fmv.d.x fa4, zero
+    fmv.d.x fa5, zero
+    fmv.d.x fa6, zero
+    fmv.d.x fa7, zero
+    fmv.d.x ft8, zero
+    fmv.d.x ft9, zero
+    fmv.d.x ft10, zero
+    fmv.d.x ft11, zero
     ret
 
 .Lenter_kernel:
@@ -312,7 +400,8 @@ __signetos_resume_return_frame:
      *     Kernel callee (`ENTRY_FLAG_TRUSTED`): pivot onto the narrowed slice
      *     of the caller's stack and call. Interrupts stay masked; nothing is
      *     scrubbed, the kernel keeps the caller's registers to itself and the
-     *     return path scrubs them.
+     *     return path scrubs them. It leaves the floating-point registers as
+     *     they are: no kernel code computes in them.
      *     TODO: revisit
      */
     clc     csp, RET_FRAME_CALLEE_SP(csp)
@@ -381,7 +470,8 @@ sys_thread_switch:
      * 1. Mask interrupts (already masked when entered through the switcher;
      *    the host runs masked), then park the caller like any other parked
      *    thread (thread.hpp, PARKED THREADS): push a `TrapFrame` onto the
-     *    current kernel stack, save all 31 capability registers, and have it
+     *    current kernel stack, save all 31 capability registers and the
+     *    floating-point ones, and have it
      *    resume at `.Lswitch_resume`, just after this call, masked. `csp` is
      *    whatever the caller handed over and is never used: the frame and the
      *    C++ below both live on the kernel stack.
@@ -435,6 +525,42 @@ sys_thread_switch:
     csc     ca7, 480(ct0)
     llc     ct1, .Lswitch_resume
     csc     ct1, TRAP_FRAME_MEPCC(ct0)
+    /* The floating-point registers and `fcsr`, as the trap vector saves
+     * them: the frame is resumed the same way. */
+    fsd     ft0, TRAP_FRAME_F0 + 0(ct0)
+    fsd     ft1, TRAP_FRAME_F0 + 8(ct0)
+    fsd     ft2, TRAP_FRAME_F0 + 16(ct0)
+    fsd     ft3, TRAP_FRAME_F0 + 24(ct0)
+    fsd     ft4, TRAP_FRAME_F0 + 32(ct0)
+    fsd     ft5, TRAP_FRAME_F0 + 40(ct0)
+    fsd     ft6, TRAP_FRAME_F0 + 48(ct0)
+    fsd     ft7, TRAP_FRAME_F0 + 56(ct0)
+    fsd     fs0, TRAP_FRAME_F0 + 64(ct0)
+    fsd     fs1, TRAP_FRAME_F0 + 72(ct0)
+    fsd     fa0, TRAP_FRAME_F0 + 80(ct0)
+    fsd     fa1, TRAP_FRAME_F0 + 88(ct0)
+    fsd     fa2, TRAP_FRAME_F0 + 96(ct0)
+    fsd     fa3, TRAP_FRAME_F0 + 104(ct0)
+    fsd     fa4, TRAP_FRAME_F0 + 112(ct0)
+    fsd     fa5, TRAP_FRAME_F0 + 120(ct0)
+    fsd     fa6, TRAP_FRAME_F0 + 128(ct0)
+    fsd     fa7, TRAP_FRAME_F0 + 136(ct0)
+    fsd     fs2, TRAP_FRAME_F0 + 144(ct0)
+    fsd     fs3, TRAP_FRAME_F0 + 152(ct0)
+    fsd     fs4, TRAP_FRAME_F0 + 160(ct0)
+    fsd     fs5, TRAP_FRAME_F0 + 168(ct0)
+    fsd     fs6, TRAP_FRAME_F0 + 176(ct0)
+    fsd     fs7, TRAP_FRAME_F0 + 184(ct0)
+    fsd     fs8, TRAP_FRAME_F0 + 192(ct0)
+    fsd     fs9, TRAP_FRAME_F0 + 200(ct0)
+    fsd     fs10, TRAP_FRAME_F0 + 208(ct0)
+    fsd     fs11, TRAP_FRAME_F0 + 216(ct0)
+    fsd     ft8, TRAP_FRAME_F0 + 224(ct0)
+    fsd     ft9, TRAP_FRAME_F0 + 232(ct0)
+    fsd     ft10, TRAP_FRAME_F0 + 240(ct0)
+    fsd     ft11, TRAP_FRAME_F0 + 248(ct0)
+    frcsr   t1
+    sd      t1, TRAP_FRAME_FCSR(ct0)
     csc     cnull, TRAP_FRAME_HANDLER_SP(ct0) /* no handler stack to zero */
     sd      zero, TRAP_FRAME_MSTATUS(ct0)     /* MPIE = 0: resumes masked */
     sd      zero, TRAP_FRAME_FLAGS(ct0)

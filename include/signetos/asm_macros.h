@@ -45,7 +45,7 @@
  * Every frame keeps its FRAME LINK at offset 48 (below). The rest of the
  * layouts follow.
  *
- * 1. `TrapFrame` (640 bytes = 37 capabilities + 6 integers, `trap.hpp`):
+ * 1. `TrapFrame` (912 bytes = 37 capabilities + 40 integers, `trap.hpp`):
  *
  *      Offset    Field              Register(s)
  *      ------    -----              -----------
@@ -75,8 +75,11 @@
  *                                   ErrorState (fault.hpp)
  *      624       handler_a3         the fault handler's `a3`: `mtval2`
  *      632       (reserved)
+ *      640..888  f[0..31]           f0..f31 (FLOATING POINT)
+ *      896       fcsr               rounding mode and flags
+ *      904       (reserved)
  *
- * 2. `ReturnFrame` (416 bytes = 26 capability slots, `switcher.hpp`):
+ * 2. `ReturnFrame` (528 bytes = 33 capability slots, `switcher.hpp`):
  *    Saves the caller's callee-saved state across a synchronous
  *    `sys_compartment_invoke` call on the same thread:
  *
@@ -97,6 +100,9 @@
  *      392       flags              `EntryRecord::flags` of the callee
  *      400       callee_comp        the callee's compartment handle (null for
  *                                   a kernel entry)
+ *      416..504  fs[0..11]          caller fs0..fs11 (FLOATING POINT)
+ *      512       fcsr               caller rounding mode and flags
+ *      520       (reserved)
  *
  *    `callee_comp` and `handler_comp` are how the trap dispatcher tells which
  *    compartment faulted: the frame directly under a fault's `TrapFrame`
@@ -111,6 +117,36 @@
  * compartment can hold a capability with those bounds, so it is what
  * identifies a frame and its kind (`unwind::kind_at`): the address says how
  * big the frame is. Popping a frame is setting `mscratchc` to it.
+ *
+ * FLOATING POINT
+ * --------------
+ * The floating-point registers are part of a thread's context like the
+ * others, and the kernel treats them the same way. It never uses them itself
+ * (it is built with F and D, and `boot.S` leaves `mstatus.FS` on for good,
+ * but no kernel code computes in floating point), so they hold whatever the
+ * thread last put there, and:
+ *
+ *   - a `TrapFrame` holds all of f0..f31 and `fcsr`: the trap vector and
+ *     `sys_thread_switch` save them at push, the trap return path loads them
+ *     back, and a new thread starts with them zero. So a thread that is
+ *     preempted gets its own values back, whoever ran meanwhile;
+ *   - a call through the switcher treats them as it treats the integer
+ *     registers. The callee-saved ones (fs0..fs11) and `fcsr` are saved in
+ *     the `ReturnFrame` and restored on return, so a callee cannot change
+ *     what its caller keeps across the call; a compartment callee starts
+ *     with every one of the 32 zero and `fcsr` zero, and the caller gets the
+ *     other 20 (ft0..ft11, fa0..fa7) back zero, so nothing passes either way
+ *     in them. That includes fa0..fa7: no floating-point argument or result
+ *     crosses a compartment call.
+ *
+ * A fault handler (fault.hpp) is entered with the registers as the faulting
+ * code left them: it is that compartment's own code. They are not in its
+ * ErrorState, so it cannot change what the faulting code resumes with: that
+ * comes from the `TrapFrame`.
+ *
+ * Saving is unconditional. A compartment that never computes in floating
+ * point pays a few dozen instructions a call and a trap for it; tracking who
+ * has touched the registers (`mstatus.FS`) to skip that is not done.
  *
  * INTERRUPT MASKING RULE
  * ----------------------
@@ -158,7 +194,9 @@
 #define TRAP_FRAME_HANDLER_COMP 592
 #define TRAP_FRAME_HANDLER_CA0  608
 #define TRAP_FRAME_HANDLER_A3   624
-#define TRAP_FRAME_SIZE         640
+#define TRAP_FRAME_F0           640
+#define TRAP_FRAME_FCSR         896
+#define TRAP_FRAME_SIZE         912
 
 #define RET_FRAME_ARG0          272
 #define RET_FRAME_ARG1          288
@@ -170,7 +208,9 @@
 #define RET_FRAME_MSTATUS       384
 #define RET_FRAME_FLAGS         392
 #define RET_FRAME_CALLEE_COMP   400
-#define RET_FRAME_SIZE          416
+#define RET_FRAME_FS0           416
+#define RET_FRAME_FCSR          512
+#define RET_FRAME_SIZE          528
 
 /*
  * KERNEL-STACK ROOM
@@ -186,15 +226,15 @@
  * (`__thread_resume_on`).
  *
  *   1. `sys_compartment_invoke` pushes a `ReturnFrame` only if at least
- *      RET_FRAME_MIN_FREE bytes are free. That covers the frame (416) plus
+ *      RET_FRAME_MIN_FREE bytes are free. That covers the frame (528) plus
  *      the most its callee puts on the kernel stack: `_prepare` (240, plus
  *      `sentry::resolve` 128 and `compartment::open` 32); for
- *      `sys_thread_switch` the `TrapFrame` it parks its caller in (640) and
+ *      `sys_thread_switch` the `TrapFrame` it parks its caller in (912) and
  *      `__signetos_thread_dispatch` with the resume path under it (96 +
  *      `resume` 48 + `unwind::resume` 176 + `install_context` 144 = 464;
  *      `sys_trap_wait`'s is the same frame and 432); or a trap in the callee
  *      -- an interrupt anywhere in compartment code, or a fault (compartment
- *      code, or a kernel bug) -- one `TrapFrame` (640) plus the trap
+ *      code, or a kernel bug) -- one `TrapFrame` (912) plus the trap
  *      dispatcher's deepest path (`__signetos_trap_dispatch` 272 +
  *      `debug::fault_report` 112 + `uart::print_dec` 48 = 432; waking the
  *      handler is 272 + 96, and a poke that stops the hart, smp.hpp, is
@@ -203,25 +243,25 @@
  *      of a page (revoke.hpp, KERNEL LOADS), which costs this stack 80
  *      bytes however deep the check goes (`revoke::check_slow` 48 +
  *      `__signetos_check_on` 32): the check itself runs on the hart's own
- *      stack. The deepest is the thread switch: 416 + 640 + 464 + 80 =
- *      1600, which leaves 128.
+ *      stack. The deepest is the thread switch: 528 + 912 + 464 + 80 =
+ *      1984, which leaves 112.
  *   2. `__signetos_trap_dispatch` enters a fault handler (fault.hpp) only if
  *      at least RET_FRAME_MIN_FREE bytes are free below the fault's
  *      `TrapFrame`: enough for the handler's kernel calls (check 1), and for
- *      a trap inside the handler (640 + 432). A fault inside a fault handler
+ *      a trap inside the handler (912 + 432). A fault inside a fault handler
  *      is never delivered again: it unwinds (fault.hpp), so a faulting
  *      handler costs one more `TrapFrame` at most. A fault with less than
  *      RET_FRAME_MIN_FREE free below its `TrapFrame` is reported and unwound,
  *      not delivered.
  *
  * On a 8048-byte thread kernel stack (two pages, `THREAD_STATE_PAGES`, less
- * the 144-byte `ThreadState`) this allows a thread sixteen nested
- * compartment calls (each 416 bytes; check 1 refuses the seventeenth at 1392
+ * the 144-byte `ThreadState`) this allows a thread twelve nested
+ * compartment calls (each 528 bytes; check 1 refuses the thirteenth at 1712
  * free), and kernel calls on top of them down to check 1. Frame sizes are
  * from `llvm-objdump` of the -O2 kernel; re-measure if the trap path or these
  * helpers grow.
  */
-#define RET_FRAME_MIN_FREE      1728
+#define RET_FRAME_MIN_FREE      2096
 
 /* `sentry::ENTRY_FLAG_TRUSTED` (sentry.hpp), as tested on `RET_FRAME_FLAGS`. */
 #define ENTRY_TRUSTED           1

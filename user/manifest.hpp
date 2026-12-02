@@ -107,6 +107,11 @@ constexpr size_t MANIFEST_NAME_BYTES = 96;  // ManifestEntry::name, NUL included
 //                 NET_RIGHT_PAY [| NET_RIGHT_DERIVE], amount = tx_bytes,
 //                 param = rx_bytes, count = sockets (all 0: launcher's whole
 //                 quota, init only)
+//   HTTP_ENDPOINT a sealed `HttpEndpoint` handle: perms = HTTP_METHOD_*
+//                 bitmask wanted, amount = max_req_bytes, param =
+//                 max_resp_bytes, name = role name (e.g. "http"). Met only
+//                 by a caller-picked endpoint at launch (never ambient);
+//                 narrowed via `http.derive` with HTTP_RIGHT_CALL only.
 // The last five are the system's own: no launcher but `init` can meet them.
 // (Kinds 7 and 8, interrupt and exception authorities, are retired: the two
 // interrupt handlers are installed by `init` itself, trap.hpp.)
@@ -124,6 +129,8 @@ constexpr uint32_t MANIFEST_QUOTA_SCHED  = 13;
 constexpr uint32_t MANIFEST_QUOTA_DISK   = 14;
 constexpr uint32_t MANIFEST_NET_REACH    = 15;
 constexpr uint32_t MANIFEST_QUOTA_NET    = 16;
+constexpr uint32_t MANIFEST_HTTP_ENDPOINT = 17;
+constexpr uint32_t MANIFEST_NPU_SESSION   = 18;
 
 constexpr uint32_t MANIFEST_REQUIRED = 1;  // flags: do not start me without it
 constexpr uint32_t MANIFEST_OWN = 2;       // flags: DIR, QUOTA_DISK: my own
@@ -224,6 +231,15 @@ inline bool manifest_is_net(uint32_t kind) {
   return kind == MANIFEST_NET_REACH || kind == MANIFEST_QUOTA_NET;
 }
 
+// True for the kinds met with a sealed HTTP endpoint handle.
+inline bool manifest_is_http(uint32_t kind) {
+  return kind == MANIFEST_HTTP_ENDPOINT;
+}
+
+inline bool manifest_is_npu(uint32_t kind) {
+  return kind == MANIFEST_NPU_SESSION;
+}
+
 // For a launcher's console: what kind of thing an entry asks for.
 inline const char* manifest_kind_name(uint32_t kind) {
   switch (kind) {
@@ -241,6 +257,8 @@ inline const char* manifest_kind_name(uint32_t kind) {
     case MANIFEST_OTYPE: return "otype";
     case MANIFEST_NET_REACH: return "net reach";
     case MANIFEST_QUOTA_NET: return "net quota";
+    case MANIFEST_HTTP_ENDPOINT: return "http endpoint";
+    case MANIFEST_NPU_SESSION: return "npu session";
     default: return "unknown";
   }
 }
@@ -314,6 +332,11 @@ inline const char* manifest_syscall_name(uint32_t id) {
 #define M_QUOTA_NET(X, slot, flags, rights, tx_bytes, rx_bytes, sockets)     \
   X(slot, ::signetos::init::MANIFEST_QUOTA_NET, flags, rights, sockets,      \
     tx_bytes, rx_bytes, "")
+#define M_HTTP_ENDPOINT(X, slot, flags, methods, max_req, max_resp, role)    \
+  X(slot, ::signetos::init::MANIFEST_HTTP_ENDPOINT, flags, methods, 0,       \
+    max_req, max_resp, role)
+#define M_NPU_SESSION(X, slot, flags)                                        \
+  X(slot, ::signetos::init::MANIFEST_NPU_SESSION, flags, 0, 0, 0, 0, "npu")
 
 #define SIGNETOS_MANIFEST_INDEX_(slot, kind, flags, perms, count, amount,    \
                                  param, name)                                \
