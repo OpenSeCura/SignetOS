@@ -259,7 +259,7 @@ int64_t send_frame_locked(init::NpuFrame* req, init::NpuFrame* resp) {
   reg_write(R_QUEUE_NOTIFY, 1);
 
   volatile VirtqUsed* tus = tx_used();
-  constexpr uint32_t MAX_WAITS = 6000;  // ~60 s worst case (10 ms each)
+  constexpr uint32_t MAX_WAITS = 30000;  // ~300 s worst case for long prefills
   for (uint32_t w = 0; w < MAX_WAITS; ++w) {
     fence();
     while (s_tx_last_used != tus->idx) {

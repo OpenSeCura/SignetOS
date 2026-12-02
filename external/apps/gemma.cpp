@@ -643,7 +643,14 @@ struct Workspace {
       b.str(path);
       b.str("'");
       if (sealing::is_sealed_as(OType::EntryPoint, fs_grant)) {
-        b.str(" (use fs_request to ask the user)");
+        const char* rel = starts_with(path, "/home/") ? path + 6 : path;
+        if (rel_path_ok(rel)) {
+          b.str(". Call fs_request(path=\"");
+          b.str(rel);
+          b.str("\", mode=\"read\") to ask the user for access.");
+        } else {
+          b.str(" (use fs_request with a relative path under /home)");
+        }
       }
       b.finish();
       return b.len;
@@ -710,7 +717,18 @@ struct Workspace {
     if (r.kind == Target::None) {
       b.str("error: no access to '");
       b.str(path);
-      b.str("' (use scratch/<file>");
+      b.str("'");
+      if (sealing::is_sealed_as(OType::EntryPoint, fs_grant)) {
+        const char* rel = starts_with(path, "/home/") ? path + 6 : path;
+        if (rel_path_ok(rel)) {
+          b.str(". Call fs_request(path=\"");
+          b.str(rel);
+          b.str("\", mode=\"write\") to ask the user for permission.");
+          b.finish();
+          return b.len;
+        }
+      }
+      b.str(" (use scratch/<file>");
       if (capability_is_valid(dir) &&
           (dir_rights & (init::FS_ADD | init::FS_CHANGE)) != 0) {
         b.str(", dir/<file>");
@@ -882,7 +900,9 @@ struct Workspace {
     b.str(g.name);
     b.str(" (");
     b.rights(g.rights);
-    b.str(")");
+    b.str("). Now use fs_read or fs_write with path=\"grant/");
+    b.str(g.name);
+    b.str("\".");
     b.finish();
     return b.len;
   }
@@ -1316,7 +1336,7 @@ void configure_tools() {
       have_http_req && (s_workspace.http_count > 0 || have_http_grant);
 
   OutBuf sys{s_system_prompt, sizeof(s_system_prompt) - 1};
-  sys.str("Confined SignetOS assistant. Writable: scratch/");
+  sys.str("Confined SignetOS assistant. Roots you already hold: scratch/(rw)");
   if (capability_is_valid(s_workspace.dir)) {
     sys.str(", dir/(");
     sys.rights(s_workspace.dir_rights);
@@ -1328,17 +1348,24 @@ void configure_tools() {
     sys.str(")");
   }
   sys.str(". ");
+  if (have_fs_grant) {
+    sys.str(
+        "For any /home file you lack access to, call fs_request(path, mode) "
+        "first, then fs_read/fs_write on the granted path; never fall back to "
+        "scratch/. ");
+  }
   if (have_http && s_workspace.http_count > 0) {
     const auto& ep = s_workspace.http_eps[0];
-    sys.str("HTTP '");
+    sys.str("HTTP endpoint '");
     sys.str(ep.name);
     sys.str("': ");
     sys.http_methods(ep.stat.methods);
     sys.put(' ');
     sys.str(ep.stat.path_prefix);
-    sys.str(" (use http_get with ");
-    sys.str(ep.stat.path_prefix);
-    sys.str("?q=topic). ");
+    sys.str(". ");
+  }
+  if (have_http && have_http_grant) {
+    sys.str("Use http_grant only for HTTP URLs, never for local files. ");
   }
   sys.finish();
 
@@ -1352,12 +1379,12 @@ void configure_tools() {
       1};
   tools[n++] = gemma::ToolDecl{
       "fs_read",
-      "Read a file.",
+      "Read a file in scratch/, dir/, file, or a granted path.",
       {{"path", "File path", true}},
       1};
   tools[n++] = gemma::ToolDecl{
       "fs_write",
-      "Write text to a file.",
+      "Write text to a file in scratch/, dir/, file, or a granted path.",
       {{"path", "File path", true}, {"content", "Text", true}},
       2};
   tools[n++] = gemma::ToolDecl{
@@ -1368,8 +1395,8 @@ void configure_tools() {
   if (have_fs_grant) {
     tools[n++] = gemma::ToolDecl{
         "fs_request",
-        "Ask user for a /home file.",
-        {{"path", "Filename under /home (e.g. notes.txt)", true},
+        "Ask the user for read or write access to a single file under /home.",
+        {{"path", "File path under /home (e.g. notes/important.txt)", true},
          {"mode", "read or write", false}},
         2};
   }
@@ -1397,7 +1424,7 @@ void configure_tools() {
     if (have_http_grant) {
       tools[n++] = gemma::ToolDecl{
           "http_grant",
-          "Ask user for HTTP access.",
+          "Ask the user for HTTP network access (URLs only, never local files).",
           {{"host", "Host", true},
            {"path_prefix", "Path prefix", true},
            {"port", "Port", false},
