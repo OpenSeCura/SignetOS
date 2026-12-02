@@ -642,15 +642,18 @@ struct Workspace {
       b.str("error: no access to '");
       b.str(path);
       b.str("'");
-      if (sealing::is_sealed_as(OType::EntryPoint, fs_grant)) {
-        const char* rel = starts_with(path, "/home/") ? path + 6 : path;
-        if (rel_path_ok(rel)) {
-          b.str(". Call fs_request(path=\"");
-          b.str(rel);
-          b.str("\", mode=\"read\") to ask the user for access.");
-        } else {
-          b.str(" (use fs_request with a relative path under /home)");
+      if (sealing::is_sealed_as(OType::EntryPoint, fs_grant) &&
+          starts_with(path, "/home/") && rel_path_ok(path + 6)) {
+        b.str(". Call fs_request(path=\"");
+        b.str(path + 6);
+        b.str("\", mode=\"read\") to ask the user for access.");
+      } else {
+        b.str(" (use scratch/<file>");
+        if (capability_is_valid(dir)) b.str(", dir/<file>");
+        if (sealing::is_sealed_as(OType::EntryPoint, fs_grant)) {
+          b.str(", or fs_request");
         }
+        b.str(")");
       }
       b.finish();
       return b.len;
@@ -718,15 +721,13 @@ struct Workspace {
       b.str("error: no access to '");
       b.str(path);
       b.str("'");
-      if (sealing::is_sealed_as(OType::EntryPoint, fs_grant)) {
-        const char* rel = starts_with(path, "/home/") ? path + 6 : path;
-        if (rel_path_ok(rel)) {
-          b.str(". Call fs_request(path=\"");
-          b.str(rel);
-          b.str("\", mode=\"write\") to ask the user for permission.");
-          b.finish();
-          return b.len;
-        }
+      if (sealing::is_sealed_as(OType::EntryPoint, fs_grant) &&
+          starts_with(path, "/home/") && rel_path_ok(path + 6)) {
+        b.str(". Call fs_request(path=\"");
+        b.str(path + 6);
+        b.str("\", mode=\"write\") to ask the user for permission.");
+        b.finish();
+        return b.len;
       }
       b.str(" (use scratch/<file>");
       if (capability_is_valid(dir) &&
@@ -1350,9 +1351,10 @@ void configure_tools() {
   sys.str(". ");
   if (have_fs_grant) {
     sys.str(
-        "For any /home file you lack access to, call fs_request(path, mode) "
-        "first, then fs_read/fs_write on the granted path; never fall back to "
-        "scratch/. ");
+        "Use scratch/<file> for your own temporary/private files. "
+        "When the user names a /home file you lack access to, call "
+        "fs_request(path, mode) first, then fs_read/fs_write on the granted "
+        "path. ");
   }
   if (have_http && s_workspace.http_count > 0) {
     const auto& ep = s_workspace.http_eps[0];
