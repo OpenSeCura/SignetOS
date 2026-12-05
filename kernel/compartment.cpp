@@ -245,10 +245,11 @@ Capability create(Capability mem_quota, Capability initial_capabilities,
   // How many capabilities to seed. The count comes from the array's own
   // bounds, which is why sys_compartment_create needs no count argument.
   size_t seed_count = 0;
-  if (capability_is_valid(initial_capabilities)) {
-    // TODO this needs to have a max value or have a sensible size check for
-    // obvious reasons.
-    seed_count = capability_get_length(initial_capabilities) / CAP_BYTES;
+  if (initial_capabilities != nullptr) {
+    if (!capability_is_valid(initial_capabilities) ||
+        sealing::is_sealed(initial_capabilities)) {
+      return fail_with(out_status, Status::InvalidCapability);
+    }
 
     // Loading through a capability without Permit_Load_Capability yields
     // untagged data, so the copies would arrive as dead bit patterns.
@@ -257,14 +258,27 @@ Capability create(Capability mem_quota, Capability initial_capabilities,
       return fail_with(out_status, Status::InvalidCapability);
     }
 
+    const uint64_t seeds_base = capability_get_base(initial_capabilities);
+    const uint64_t seeds_len = capability_get_length(initial_capabilities);
+    if ((seeds_base & (CAP_BYTES - 1)) != 0 || seeds_len > ~0ULL - seeds_base) {
+      return fail_with(out_status, Status::InvalidCapability);
+    }
+    // Never read MMIO device space as capability seeds.
+    if (seeds_base < vm::GIGAPAGE_SIZE) {
+      return fail_with(out_status, Status::NotInRange);
+    }
+
+    seed_count = seeds_len / CAP_BYTES;
+    if (seed_count > MAX_CAP_SLOTS - RW_SLOT_SEED_BASE) {
+      return fail_with(out_status, Status::TooManyCapabilities);
+    }
+
     // Make sure we are not tricked into copying the kernel stack to the
-    //  new comp as an initial arg capability
+    // new comp as an initial arg capability.
     const Capability sp = __builtin_cheri_stack_get();
     const uint64_t sp_base = capability_get_base(sp);
     const uint64_t sp_top = sp_base + capability_get_length(sp);
-    const uint64_t seeds_base = capability_get_base(initial_capabilities);
-    const uint64_t seeds_top =
-        seeds_base + capability_get_length(initial_capabilities);
+    const uint64_t seeds_top = seeds_base + seeds_len;
     if (seeds_base < sp_top && sp_base < seeds_top) {
       return fail_with(out_status, Status::NotInRange);
     }
