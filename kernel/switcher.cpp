@@ -233,12 +233,14 @@ extern "C" Capability __signetos_switcher_prepare(Sentry entry_point,
         return refuse(Status::InvalidCapability);
       }
     }
-    // A lent stack buffer cannot be given stack pointers: the callee could
-    // leave one to its own slice there, outliving the slice.
+    // Strip StoreLocal from every unsealed argument unconditionally so a
+    // callee can never leave a pointer to its own stack slice inside any
+    // caller-lent buffer (and sealed stack handles are not stripped/untagged).
     for (size_t i = 0; i < 5; ++i) {
-      if (into_stack(frame->args[i], ~0ULL)) {
+      if (capability_is_valid(frame->args[i]) &&
+          !sealing::is_sealed(frame->args[i])) {
         frame->args[i] =
-            capability_and_perms(frame->args[i], ~perms::StoreLocal);
+            capability_restrict_levels(frame->args[i], perms::StoreLocal);
       }
       inspect::assert_user_capability(frame->args[i], "switcher_prepare:arg");
     }
