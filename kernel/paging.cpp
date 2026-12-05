@@ -98,9 +98,12 @@ Paging s_paging;
 size_t s_slot_count = 0;
 size_t slot_count() { return __atomic_load_n(&s_slot_count, __ATOMIC_ACQUIRE); }
 
-// The boot root, kept by set_retag_root to build capabilities again, and
-// where the CT field sits in the upper word of a capability's bits.
+// The boot root, kept by set_retag_root to build capabilities again, a
+// seal-only authority (no Unseal!) for re-sealing swapped handles after
+// `sealing::drop_user_authorities()`, and where the CT field sits in the upper
+// word of a capability's bits.
 Capability s_retag_root = nullptr;
+Capability s_seal_root = nullptr;
 uint64_t s_ct_shift = 0;
 constexpr uint64_t CT_MASK = 0x1F;
 
@@ -210,9 +213,13 @@ void rebuild_locked(volatile uint64_t* w, volatile Capability* c) {
   if (ct == static_cast<uint64_t>(OType::Sentry)) {
     built = sealing::seal_entry(built);
   } else if (ct != 0) {
-    // Null for the types below kOTypeMin, which no page can hold.
-    built = sealing::seal_with(sealing::authority_for(static_cast<OType>(ct)),
-                               built);
+    // Null for the types below kOTypeMin, which no page can hold. Uses the
+    // seal-only root so the kernel never retains Unseal on user object types.
+    Capability auth = nullptr;
+    if (ct >= kOTypeMin && ct <= kOTypeMax && capability_is_valid(s_seal_root)) {
+      auth = capability_set_bounds(capability_set_address(s_seal_root, ct), 1);
+    }
+    built = sealing::seal_with(auth, built);
   }
   *c = built;
   if (!capability_is_valid(*c) || w[0] != lo || w[1] != hi) {
@@ -634,6 +641,7 @@ void release_resident() { s_lock.release(); }
 
 bool set_retag_root(Capability root) {
   s_retag_root = nullptr;
+  s_seal_root = nullptr;
   if (!capability_is_valid(root) ||
       !capability_is_valid(sealing::g_type_root)) {
     return false;
@@ -659,8 +667,11 @@ bool set_retag_root(Capability root) {
     return false;
   }
   s_ct_shift = static_cast<uint64_t>(__builtin_ctzll(diff));
-  s_retag_root = root;
-  return true;
+  s_seal_root = capability_and_perms(sealing::g_type_root, perms::Seal);
+  // Pageable user memory never holds raw sealing authorities; drop Seal and
+  // Unseal from the retag root so `cbld` can never recreate an unseal key.
+  s_retag_root = capability_and_perms(root, ~(perms::Seal | perms::Unseal));
+  return capability_is_valid(s_seal_root) && capability_is_valid(s_retag_root);
 }
 
 #if defined(SIGNETOS_PAGE_TEST)

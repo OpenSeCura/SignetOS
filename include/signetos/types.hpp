@@ -46,53 +46,42 @@ using Sentry = Capability;
 //                 but CT 1, so neither makes a return sentry or opens any
 //                 sentry.
 //
-// 24 object types are available; 15 and 26..31 are spare.
+// 24 object types are available (`8..31`).
+// Kernel object types occupy `[kOTypeMin, kKernelOTypeMax]` contiguously so
+// the kernel can narrow `g_type_root` to `[8, 13)` right after seeding `init`
+// and retain zero authority over user-managed types `[kFirstUserOType, 31]`.
+// 24..31 are spare.
 enum class OType : uint64_t {
     Unsealed         = 0,
     Sentry           = 1,
     ReturnSentry     = 2,
+
+    // --- Kernel-managed object types (8..12) ---
     QuotaVm          = 8,
     QuotaThreadMem   = 9,
-    QuotaHeap        = 10,
-    QuotaSched       = 11,
-    FsFile           = 12,  // fs: file handles (boot/fs.cpp)
-    Compartment      = 13,
-    Thread           = 14,
+    Compartment      = 10,
+    Thread           = 11,
+    EntryPoint       = 12,
 
-    // Compartment-minted sealing types (CORE_DESIGN.md §2.3). Like QuotaSched
-    // and the Fs types these are managed in user space: the kernel mints the
-    // two authorities for `init` at boot and never seals with them itself;
-    // `init` delegates them to the `sealer` service (user/vseal.hpp).
-    TypeKey          = 16,
-    SealedObject     = 17,
-
-    // The handle to a capability_sentry_t pool object. Distinct from Sentry:
-    // Sentry (CT = 1) is the hardware-jumpable code capability kept inside the
-    // slot, and yseal cannot produce it. EntryPoint is the opaque data handle
-    // the caller holds, which is neither jumpable nor dereferenceable.
-    EntryPoint       = 18,
-    Trap             = 19,
-
-    FsQuota          = 20,  // fs: disk quota handles
-    FsDir            = 21,  // fs: directory handles
-
-    // heap: allocation handles, each the authority to free one block
-    // (external/services/heap.cpp). User-managed like QuotaHeap: the kernel
-    // mints both authorities for `init` at boot and never seals with them;
-    // `init` delegates them to the `heap` service.
-    HeapAllocation   = 22,
-
-    // net: network quota (budget only), reach (access), and socket handles
-    // (external/services/net.cpp). User-managed like Fs*: the kernel mints
-    // the three authorities for `init`, which delegates them to `net`.
-    NetQuota         = 23,
-    NetReach         = 24,
-    NetSocket        = 25,
+    // --- User-managed object types (13..23) ---
+    QuotaHeap        = 13,  // heap: heap quota handles
+    HeapAllocation   = 14,  // heap: allocation handles
+    QuotaSched       = 15,  // sched: CPU quota handles
+    FsFile           = 16,  // fs: file handles
+    FsDir            = 17,  // fs: directory handles
+    FsQuota          = 18,  // fs: disk quota handles
+    TypeKey          = 19,  // sealer: compartment-minted type keys
+    SealedObject     = 20,  // sealer: compartment-minted sealed objects
+    NetQuota         = 21,  // net: network quota handles (budget only)
+    NetReach         = 22,  // net: network reach handles (access)
+    NetSocket        = 23,  // net: socket handles
 };
 
 // The range yseal and yunseal will act on. Outside it they clear the tag.
-constexpr uint64_t kOTypeMin = 8;
-constexpr uint64_t kOTypeMax = 31;
+constexpr uint64_t kOTypeMin       = 8;
+constexpr uint64_t kKernelOTypeMax = 12;
+constexpr uint64_t kFirstUserOType = 13;
+constexpr uint64_t kOTypeMax       = 31;
 
 constexpr bool otype_is_sealable(OType t) {
     return static_cast<uint64_t>(t) >= kOTypeMin &&

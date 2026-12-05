@@ -114,6 +114,18 @@ inline bool init_type_root(Capability root) {
     return true;
 }
 
+// Narrows `g_type_root` to the contiguous kernel object-type range
+// `[kOTypeMin, kKernelOTypeMax]` once `init` has been seeded, so the kernel
+// holds neither `Seal` nor `Unseal` over any user-managed object type.
+inline void drop_user_authorities() {
+    if (!capability_is_valid(g_type_root)) {
+        return;
+    }
+    Capability k = capability_set_address(g_type_root, kOTypeMin);
+    k = capability_set_bounds(k, kKernelOTypeMax - kOTypeMin + 1);
+    g_type_root = capability_is_valid(k) ? k : nullptr;
+}
+
 // The authority naming exactly one object type: address t, bounds [t, t+1).
 //
 // Bounding to a single type is what stops one authority from standing in for

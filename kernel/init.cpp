@@ -147,6 +147,11 @@ Status launch(Capability system_quota, Capability thread_quota,
   init_seeds[idx++] = sealing::authority_for(OType::NetReach);
   init_seeds[idx++] = sealing::authority_for(OType::NetSocket);
 
+  // Drop user-managed OType authorities from the kernel now that `init` has
+  // been seeded with them. Under `PAGING=0` the kernel holds neither Seal nor
+  // Unseal over user types; under `PAGING=1` `paging.cpp` keeps Seal-only.
+  sealing::drop_user_authorities();
+
   // Check the init seed table: these kernel-minted authorities
   // are written straight into `init`'s capability table.
   for (size_t i = 0; i < INIT_SEED_COUNT; ++i) {

@@ -126,7 +126,6 @@ const char* otype_name(uint64_t ct) {
         case OType::TypeKey:        return "TypeKey";
         case OType::SealedObject:   return "SealedObject";
         case OType::EntryPoint:     return "EntryPoint";
-        case OType::Trap:           return "Trap";
         case OType::FsQuota:        return "FsQuota";
         case OType::FsDir:          return "FsDir";
         case OType::HeapAllocation: return "HeapAllocation";

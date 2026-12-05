@@ -125,18 +125,11 @@ void assert_user_capability(Capability cap, const char* site) {
   //    `NetQuota`, `NetReach`, `NetSocket`). Never one the kernel authenticates
   //    its own objects with.
   if ((perms & (perms::Seal | perms::Unseal)) != 0) {
-    constexpr uint64_t kFirstUserOType = static_cast<uint64_t>(OType::Trap) + 1;
     constexpr uint64_t kForbidden = perms::Load | perms::Store | perms::Execute |
                                     perms::LoadCapability | perms::LoadMutable |
                                     perms::AccessSystemRegs;
-    const bool user_otype =
-        (base == static_cast<uint64_t>(OType::QuotaHeap) && len == 1) ||
-        (base == static_cast<uint64_t>(OType::QuotaSched) && len == 1) ||
-        (base == static_cast<uint64_t>(OType::FsFile) && len == 1) ||
-        (base == static_cast<uint64_t>(OType::TypeKey) && len == 1) ||
-        (base == static_cast<uint64_t>(OType::SealedObject) && len == 1) ||
-        base >= kFirstUserOType;
-    if (sealed || (perms & kForbidden) != 0 || len == 0 || !user_otype ||
+    if (sealed || (perms & kForbidden) != 0 || len == 0 ||
+        base < kFirstUserOType || base > kOTypeMax ||
         len > (kOTypeMax + 1 - base)) {
       panic(site, "Seal/Unseal authority over reserved OTypes or with memory perms",
             cap);
@@ -197,12 +190,7 @@ void assert_user_capability(Capability cap, const char* site) {
   // 6. Kernel object handles (`yseal`ed with a kernel OType) cannot be
   //    dereferenced without `g_type_root`; their bounds are a kernel descriptor
   //    in dynamic memory or `.bss` and nothing more needs checking.
-  const bool user_sealed = ct == static_cast<uint64_t>(OType::QuotaHeap) ||
-                           ct == static_cast<uint64_t>(OType::QuotaSched) ||
-                           ct == static_cast<uint64_t>(OType::FsFile) ||
-                           ct == static_cast<uint64_t>(OType::TypeKey) ||
-                           ct == static_cast<uint64_t>(OType::SealedObject) ||
-                           ct > static_cast<uint64_t>(OType::Trap);
+  const bool user_sealed = ct >= kFirstUserOType;
   if (sealed && !user_sealed) {
     if (!(in_dyn || within(base, top, k.bss_start, k.bss_end))) {
       panic(site, "Kernel object handle points outside descriptor memory", cap);
