@@ -110,12 +110,16 @@ inline Capability mint(const Authority& a, Capability record) {
   const uint64_t base = capability_get_base(record);
   const uint64_t len = capability_get_length(record);
   const uint64_t addr = capability_get_address(record);
-  if (addr < base || addr > base + len ||
+  if (addr < base || addr - base > len ||
       (addr & (sizeof(Capability) - 1)) != 0 ||
-      (base + len) - addr < sizeof(Capability)) {
+      len - (addr - base) < sizeof(Capability)) {
     return nullptr;
   }
   Capability key = capability_set_bounds(record, sizeof(Capability));
+  if (!capability_is_valid(key) || capability_get_base(key) != addr ||
+      capability_get_length(key) != sizeof(Capability)) {
+    return nullptr;
+  }
   key = capability_and_perms(key, perms::Load | perms::Store);
   if (!capability_is_valid(key)) {
     return nullptr;
@@ -141,7 +145,7 @@ inline Capability derive(const Authority& a, Capability key,
 // unsealed, carry Load | LoadCapability | Store | StoreCapability (the header
 // is written through it, and the handle keeps its permissions), be 16-byte
 // aligned at its address, and span the 16-byte header plus at least one byte
-// of payload. Writes a tagged, permissionless copy of the key into the header
+// of payload. Writes a tagged, Store-only copy of the key into the header
 // and returns a capability addressed at the payload, bounded from the header
 // to the end of `obj`, sealed as SealedObject.
 inline Capability seal(const Authority& a, Capability key, Capability obj) {
@@ -161,38 +165,52 @@ inline Capability seal(const Authority& a, Capability key, Capability obj) {
   const uint64_t base = capability_get_base(obj);
   const uint64_t len = capability_get_length(obj);
   const uint64_t addr = capability_get_address(obj);
-  if (addr < base || addr > base + len ||
+  if (addr < base || addr - base > len ||
       (addr & (sizeof(Capability) - 1)) != 0 ||
-      (base + len) - addr <= sizeof(Capability)) {
+      len - (addr - base) <= sizeof(Capability)) {
     return nullptr;
   }
 
+  const uint64_t total_len = len - (addr - base);
   Capability bounded = obj;
   if (addr > base) {
-    bounded = capability_set_bounds(obj, (base + len) - addr);
-    if (!capability_is_valid(bounded)) {
+    bounded = capability_set_bounds(obj, total_len);
+    if (!capability_is_valid(bounded) || capability_get_base(bounded) != addr) {
       return nullptr;
     }
   }
+  const uint64_t payload_addr = addr + sizeof(Capability);
+  const uint64_t payload_len =
+      (capability_get_base(bounded) + capability_get_length(bounded)) -
+      payload_addr;
+  // Reject objects whose payload bounds would round backward over the 16-byte
+  // TypeKey header during `unseal()`.
+  Capability payload_probe = capability_set_bounds(
+      capability_set_address(bounded, payload_addr), payload_len);
+  if (!capability_is_valid(payload_probe) ||
+      capability_get_base(payload_probe) < payload_addr) {
+    return nullptr;
+  }
 
-  // The header copy: the key with every access permission stripped, so that
-  // reading an object's header yields nothing usable, sealed as TypeKey so
-  // that only a holder of the authority could have made it.
+  // The header copy keeps only Permit_Store (not Permit_Load) so an
+  // unseal-only key cannot forge a header by overwriting raw object memory,
+  // and reading the header never yields unseal authority.
   Capability open_key = sealing::unseal_with(a.key, key);
   if (!capability_is_valid(open_key)) {
     return nullptr;
   }
   Capability stripped_key =
-      sealing::seal_with(a.key, capability_and_perms(open_key, 0));
+      sealing::seal_with(a.key, capability_and_perms(open_key, perms::Store));
   if (!capability_is_valid(stripped_key)) {
     return nullptr;
   }
 
   // Written through the caller's capability, and read back: memory that does
-  // not keep tags (a device window) cannot hold a sealed object.
+  // not keep tags (a device window) or drops Store on load cannot hold it.
   *reinterpret_cast<volatile Capability*>(bounded) = stripped_key;
   Capability readback = *reinterpret_cast<volatile Capability*>(bounded);
-  if (!capability_is_valid(readback)) {
+  if (!capability_is_valid(readback) ||
+      (capability_get_perms(readback) & perms::Store) == 0) {
     return nullptr;
   }
 
@@ -224,7 +242,8 @@ inline Capability unseal(const Authority& a, Capability key,
   const uint64_t base = capability_get_base(open);
   const uint64_t len = capability_get_length(open);
   const uint64_t payload_addr = capability_get_address(open);
-  if (payload_addr < base + sizeof(Capability) || payload_addr >= base + len ||
+  if (payload_addr < base || payload_addr - base < sizeof(Capability) ||
+      payload_addr - base >= len ||
       (payload_addr & (sizeof(Capability) - 1)) != 0) {
     return nullptr;
   }
@@ -233,12 +252,19 @@ inline Capability unseal(const Authority& a, Capability key,
       capability_set_address(open, payload_addr - sizeof(Capability));
   Capability hdr = *reinterpret_cast<const volatile Capability*>(hdr_cap);
   if (!capability_is_valid(hdr) || !sealing::is_sealed_as(OType::TypeKey, hdr) ||
+      (capability_get_perms(hdr) & perms::Store) == 0 ||
       capability_get_address(hdr) != capability_get_address(key)) {
     return nullptr;
   }
 
-  Capability payload = capability_set_bounds(open, (base + len) - payload_addr);
-  return capability_is_valid(payload) ? payload : nullptr;
+  const uint64_t payload_len = len - (payload_addr - base);
+  Capability payload = capability_set_bounds(open, payload_len);
+  // Ensure CHERI bounds rounding never exposes the 16-byte TypeKey header.
+  if (!capability_is_valid(payload) ||
+      capability_get_base(payload) < payload_addr) {
+    return nullptr;
+  }
+  return payload;
 }
 
 }  // namespace signetos::user::vseal

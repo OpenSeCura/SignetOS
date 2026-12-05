@@ -170,11 +170,11 @@ void run_checks() {
             capability_get_address(
                 *reinterpret_cast<volatile Capability*>(&s_obj_a[0])) ==
                 addr(s_record_a));
-  check("the header copy carries no permissions",
+  check("the header copy carries Store only",
         (capability_get_perms(
              *reinterpret_cast<volatile Capability*>(&s_obj_a[0])) &
          (perms::Load | perms::Store | perms::LoadCapability |
-          perms::StoreCapability | perms::Execute)) == 0);
+          perms::StoreCapability | perms::Execute)) == perms::Store);
 
   const Capability p_a = unseal(key_a, h_a);
   check("unseal under the right key returns the payload",
@@ -247,6 +247,9 @@ void run_checks() {
   check("the memory's owner can retype an object with another key it holds",
         !capability_is_valid(unseal(key_a, h_a)) &&
             capability_is_valid(unseal(key_b, h_a)));
+  *hdr_a = k_open;
+  check("an unseal-only key in the header opens nothing",
+        !capability_is_valid(unseal(key_a, h_a)));
   *hdr_a = genuine;
 
   // --- Refusals --------------------------------------------------------------
