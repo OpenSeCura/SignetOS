@@ -41,6 +41,9 @@ extern "C" void __thread_exit_to_host(signetos::thread::ThreadState* t,
 extern "C" [[noreturn]] void __thread_resume_on(
     signetos::thread::ThreadState* next, signetos::Capability sp,
     signetos::thread::ThreadState* dead);
+extern "C" [[noreturn]] void __thread_switch_to(
+    signetos::thread::ThreadState* next, signetos::Capability sp,
+    signetos::thread::ThreadState* prev);
 extern "C" void __thread_start(void);
 extern "C" [[noreturn]] void __signetos_resume_trap_frame(void);
 extern "C" [[noreturn]] void __signetos_resume_return_frame(void);
@@ -434,6 +437,9 @@ extern "C" void __signetos_teardown_thread(ThreadState* t) {
   teardown_thread(t);
 }
 
+// Releases `prev` after `__thread_switch_to` has pivoted off `prev`'s stack.
+extern "C" void __signetos_release_thread(ThreadState* t) { release(t); }
+
 extern "C" void __signetos_thread_dispatch(Capability thread_handle,
                                            trap::TrapFrame* saved_frame) {
   // A refused switch comes back here with the Status in the caller's `a0`,
@@ -469,14 +475,11 @@ extern "C" void __signetos_thread_dispatch(Capability thread_handle,
   // `Status::Ok`, never the handle it passed in.
   saved_frame->a[0] = nullptr;
 
-  // Release the outgoing context. This function runs on `prev`'s kernel page
-  // (below `saved_frame`), so on more than one hart the clearing of
-  // FLAG_RUNNING has to move to after this hart has left it, or another hart
-  // may resume `prev` onto this frame while it is live. One hart today:
-  // nobody can take `prev` before this hart has left.
+  // Park `prev` now, then pivot onto `t`'s kernel stack BEFORE releasing
+  // `prev->FLAG_RUNNING` so another hart cannot resume `prev` on our live
+  // stack frame.
   if (prev != nullptr) {
     prev->kernel_sp = reinterpret_cast<Capability>(saved_frame);
-    release(prev);
   } else {
     c->host_kernel_sp = reinterpret_cast<Capability>(saved_frame);
   }
@@ -484,7 +487,7 @@ extern "C" void __signetos_thread_dispatch(Capability thread_handle,
   // Only once the switch is committed, so a refused handle never shows up
   // (TRACE_SWITCH=1 builds only).
   debug::trace_switch(prev != nullptr ? prev->tid : 0, t->tid);
-  resume(t);
+  __thread_switch_to(t, t->kernel_sp, prev);
 }
 
 // Where `sys_trap_wait`'s `event` points, if the kernel may write an

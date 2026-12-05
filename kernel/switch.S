@@ -631,6 +631,27 @@ __thread_resume_on:
     .size __thread_resume_on, . - __thread_resume_on
 
     /*
+     * `__thread_switch_to(ThreadState* next, Capability sp, ThreadState* prev)`
+     * Pivots `csp` onto `next`'s kernel stack (`sp`) BEFORE releasing `prev`'s
+     * `FLAG_RUNNING` bit, so another hart cannot take `prev` and overwrite this
+     * hart's live stack frame.
+     */
+    .align 4
+    .globl __thread_switch_to
+    .type __thread_switch_to, @function
+__thread_switch_to:
+    cmv     csp, ca1
+    cmv     cs0, ca0
+    beqz    a2, 1f
+    cmv     ca0, ca2
+    cjal    cra, __signetos_release_thread
+1:
+    cmv     ca0, cs0
+    cjal    cra, __signetos_resume_thread
+    unimp
+    .size __thread_switch_to, . - __thread_switch_to
+
+    /*
      * `__thread_start`
      * Where a new thread starts (`thread::create` parks it here): `ct0` =
      * entry sentry, `ca0` = `initial_arg`, `cgp` = compartment cap table,
