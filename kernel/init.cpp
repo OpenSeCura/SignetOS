@@ -220,6 +220,7 @@ Status launch(Capability system_quota, Capability thread_quota,
     }
   }
   manifest.mmio = vm::device_window(0, vm::GIGAPAGE_SIZE);
+  vm::drop_device_window();
   manifest.uart_img = boot_image_cap(_boot_img_uart);
   manifest.dma_img = boot_image_cap(_boot_img_dma);
   manifest.blk_img = boot_image_cap(_boot_img_blk);
@@ -275,7 +276,10 @@ Status launch(Capability system_quota, Capability thread_quota,
   Capability init_table = compartment::table_writable(init_comp);
   Capability sched_run = nullptr;
   if (capability_is_valid(init_table)) {
-    sched_run = reinterpret_cast<Capability*>(init_table)[RW_SLOT_SCHED_RUN];
+    auto* slots = reinterpret_cast<Capability*>(init_table);
+    sched_run = slots[RW_SLOT_SCHED_RUN];
+    slots[RW_SLOT_SCHED_RUN] = nullptr;
+    slots[compartment::SLOT_SELF] = nullptr;
   }
   if (!sealing::is_sealed_as(OType::EntryPoint, sched_run)) {
     return Status::Ok;

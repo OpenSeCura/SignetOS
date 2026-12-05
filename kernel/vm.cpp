@@ -558,6 +558,8 @@ Capability device_window(uint64_t pa, size_t len) {
   return capability_is_valid(c) ? c : nullptr;
 }
 
+void drop_device_window() { s_devices = nullptr; }
+
 uint64_t boot_reserved_end() { return s_boot_reserved_end; }
 uint64_t direct_map_top() { return s_direct_top; }
 

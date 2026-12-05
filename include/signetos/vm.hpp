@@ -285,6 +285,7 @@ Capability phys_view(uint64_t pa, size_t len);
 // window over the whole gigabyte in the BootManifest, and `init` carves the
 // per-device windows it hands to the drivers from it using the DTB.
 Capability device_window(uint64_t pa, size_t len);
+void drop_device_window();
 
 //
 // Translation
