@@ -92,10 +92,24 @@ uint64_t mark_bit(uint64_t va) {
 }
 
 // Marks `[base, top)`, which lies in one revocable allocation, in bitmap
-// `which`.
+// `which`. Uses 64-bit word stores for full interior words (1024 B of VA per
+// word) to keep interrupts-masked marking fast even on multi-megabyte frees.
 void mark(uint64_t base, uint64_t top, unsigned which) {
-  for (uint64_t va = base; va < top; va += 16) {
-    *mark_word(va, which) |= mark_bit(va);
+  uint64_t va = base;
+  while (va < top) {
+    const uint64_t bit_idx = ((va - vm::DYNAMIC_BASE) / 16) % 64;
+    const uint64_t remaining_granules = (top - va) / 16;
+    if (bit_idx == 0 && remaining_granules >= 64) {
+      *mark_word(va, which) = ~0ULL;
+      va += 64 * 16;
+    } else {
+      const uint64_t take =
+          remaining_granules < (64 - bit_idx) ? remaining_granules : (64 - bit_idx);
+      const uint64_t mask =
+          (take == 64) ? ~0ULL : (((1ULL << take) - 1ULL) << bit_idx);
+      *mark_word(va, which) |= mask;
+      va += take * 16;
+    }
   }
   const uint64_t lo = vm::bitmap_of(base, which);
   const uint64_t hi = vm::bitmap_of(top - 1, which) + 1;
@@ -185,10 +199,26 @@ Status revoke(Capability comp, Capability mem_cap, uint64_t* out_epoch) {
   }
 
   // Into the next sweep's bitmap, whether or not one is running now (TWO
-  // BITMAPS), and that sweep's is the epoch the range belongs to.
+  // BITMAPS), and that sweep's is the epoch the range belongs to. Re-verify
+  // under `s_lock` that every page in `[mem_base, mem_top)` is still revocable
+  // and its bitmap page is still mapped (closing the unlocked gap after
+  // `compartment::owns_inside` on SMP).
   Locked hold(s_lock);
   const uint64_t epoch = g_started + 1;
-  mark(mem_base, mem_top, bitmap_for(epoch));
+  const unsigned which = bitmap_for(epoch);
+  for (uint64_t page = mem_base & ~(vm::PAGE_SIZE - 1); page < mem_top;
+       page += vm::PAGE_SIZE) {
+    const uint64_t flags = vm::leaf_flags(page);
+    if ((flags & vm::pte::Revocable) == 0 ||
+        (flags & vm::pte::Quarantined) != 0) {
+      return Status::NotInRange;
+    }
+    if (vm::leaf_flags(vm::bitmap_of(page, which) & ~(vm::PAGE_SIZE - 1)) ==
+        0) {
+      return Status::NotInRange;
+    }
+  }
+  mark(mem_base, mem_top, which);
   if (out_epoch != nullptr) {
     *out_epoch = epoch;
   }
