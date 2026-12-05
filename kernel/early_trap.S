@@ -220,6 +220,40 @@ _early_trap_entry:
     cmv     ca5, cnull
     cmv     ca6, cnull
     cmv     ca7, cnull
+    /* Give the fault handler clean, deterministic floating-point state. */
+    fmv.d.x ft0, zero
+    fmv.d.x ft1, zero
+    fmv.d.x ft2, zero
+    fmv.d.x ft3, zero
+    fmv.d.x ft4, zero
+    fmv.d.x ft5, zero
+    fmv.d.x ft6, zero
+    fmv.d.x ft7, zero
+    fmv.d.x fs0, zero
+    fmv.d.x fs1, zero
+    fmv.d.x fa0, zero
+    fmv.d.x fa1, zero
+    fmv.d.x fa2, zero
+    fmv.d.x fa3, zero
+    fmv.d.x fa4, zero
+    fmv.d.x fa5, zero
+    fmv.d.x fa6, zero
+    fmv.d.x fa7, zero
+    fmv.d.x fs2, zero
+    fmv.d.x fs3, zero
+    fmv.d.x fs4, zero
+    fmv.d.x fs5, zero
+    fmv.d.x fs6, zero
+    fmv.d.x fs7, zero
+    fmv.d.x fs8, zero
+    fmv.d.x fs9, zero
+    fmv.d.x fs10, zero
+    fmv.d.x fs11, zero
+    fmv.d.x ft8, zero
+    fmv.d.x ft9, zero
+    fmv.d.x ft10, zero
+    fmv.d.x ft11, zero
+    fscsr   zero
     clc     ca0, TRAP_FRAME_HANDLER_CA0(csp) /* the ErrorState */
     csrr    a1, mtval
     csrr    ca2, mepcc
