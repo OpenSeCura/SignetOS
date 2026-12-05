@@ -154,7 +154,9 @@ EntryRecord* find_free_entry(Capability comp_page) {
   for (Capability p = c->entries; capability_is_valid(p); p = header_of(p)->next) {
     EntryRecord* records = entries_of(p);
     for (size_t i = 0; i < ENTRIES_PER_PAGE; ++i) {
-      if (!capability_is_valid(records[i].pcc)) {
+      if (!capability_is_valid(records[i].pcc) &&
+          !capability_is_valid(records[i].owner) &&
+          (records[i].flags & sentry::ENTRY_FLAG_DEAD) == 0) {
         return &records[i];
       }
     }
@@ -664,6 +666,15 @@ Status deallocate(Capability comp, Capability mem_quota,
   if (!capability_is_valid(comp_page)) {
     return Status::InvalidCapability;
   }
+  if (!capability_is_valid(mem_capability) ||
+      sealing::is_sealed(mem_capability)) {
+    return Status::InvalidCapability;
+  }
+  if (!sealing::is_sealed_as(OType::QuotaVm, mem_quota) ||
+      !capability_has_perms(mem_quota, perms::Load) ||
+      quota::unseal(quota::vm_tree(), mem_quota) == nullptr) {
+    return Status::InvalidCapability;
+  }
 
   Compartment* c = reinterpret_cast<Compartment*>(comp_page);
   Locked hold(c->lock);
@@ -672,7 +683,7 @@ Status deallocate(Capability comp, Capability mem_quota,
   }
 
   // Searched in this compartment's chain, so finding it is what proves
-  // ownership
+  // ownership.
   Capability funder = nullptr;
   Range* range =
       find_range(comp_page, capability_get_base(mem_capability), &funder);
@@ -690,6 +701,37 @@ Status deallocate(Capability comp, Capability mem_quota,
   // Free through the capability stored in the record so the WHOLE range is
   // released, even if the caller passed a truncated capability.
   Capability whole = range->cap;
+  const uint64_t whole_base = capability_get_base(whole);
+  const uint64_t whole_end = whole_base + capability_get_length(whole);
+
+  auto overlaps = [whole_base, whole_end](Capability cap) -> bool {
+    if (!capability_is_valid(cap)) {
+      return false;
+    }
+    const uint64_t b = capability_get_base(cap);
+    const uint64_t l = capability_get_length(cap);
+    return b < whole_end && l > 0 && b + l > whole_base;
+  };
+
+  // Invalidate any entry point or fault handler targeting this allocation so
+  // quarantined code cannot be entered before the revocation sweep runs.
+  for (Capability p = c->entries; capability_is_valid(p); p = header_of(p)->next) {
+    EntryRecord* records = entries_of(p);
+    for (size_t i = 0; i < ENTRIES_PER_PAGE; ++i) {
+      if (overlaps(records[i].pcc)) {
+        __atomic_store_n(&records[i].pcc, static_cast<Capability>(nullptr),
+                         __ATOMIC_RELEASE);
+        records[i].cgp = nullptr;
+        records[i].owner = nullptr;
+        records[i].min_stack = 0;
+        records[i].flags = sentry::ENTRY_FLAG_DEAD;
+      }
+    }
+  }
+  if (overlaps(c->fault_handler)) {
+    c->fault_handler = nullptr;
+  }
+
   // The funder pays until the sweep has reclaimed the memory (quota.hpp,
   // OWED).
   const uint64_t freed = vm::free_pages(whole);

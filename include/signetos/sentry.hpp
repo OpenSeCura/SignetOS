@@ -77,6 +77,10 @@ namespace signetos::sentry {
 // `sys_thread_create` refuses trusted entries.
 constexpr uint64_t ENTRY_FLAG_TRUSTED = 1u << 0;
 
+// Marks a slot cleared by vm_deallocate so it is never reused while the
+// compartment is alive (old handles keep pointing at the slot).
+constexpr uint64_t ENTRY_FLAG_DEAD = 1u << 1;
+
 // The stack slice a `sys_sentry` entry runs on (switcher.hpp, STACK SLICES).
 constexpr uint64_t DEFAULT_MIN_STACK = 8192;
 
