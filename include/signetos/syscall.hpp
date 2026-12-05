@@ -100,7 +100,8 @@ capability_t sys_vm_allocate(
 
 // Frees `mem_capability` and credits the bytes back to `mem_quota`. The range
 // is quarantined, not unmapped: it stays reachable until the revocation sweep.
-void sys_vm_deallocate(
+// Returns a `Status` (0 = Ok).
+uint64_t sys_vm_deallocate(
     capability_compartment_t comp,
     capability_quota_vm_t    mem_quota,
     capability_t             mem_capability
@@ -228,7 +229,8 @@ capability_compartment_t sys_compartment_create(
 );
 
 // Destroys `comp`. Any genuine handle will do, the destroy-only one included.
-void sys_compartment_destroy(
+// Returns a `Status` (0 = Ok).
+uint64_t sys_compartment_destroy(
     capability_compartment_t comp
 );
 
@@ -284,7 +286,7 @@ capability_thread_t sys_thread_create(
     capability_t                  initial_arg
 );
 
-void sys_thread_exit(
+uint64_t sys_thread_exit(
     int status
 );
 
@@ -355,7 +357,7 @@ uint64_t sys_page_setup(
 uint64_t sys_page_next(
     capability_data_t buf
 );
-void sys_page_done(
+uint64_t sys_page_done(
     capability_data_t buf
 );
 

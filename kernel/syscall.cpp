@@ -159,16 +159,7 @@ Capability gate(Id id) {
 
 }  // namespace signetos::syscall
 
-// A void body's `ca0` still travels back through the switcher's outbound
-// capability check (`__signetos_switcher_return`). Clear it so no kernel-internal
-// capability can leak out as a stale return value. Always the last statement.
-#define SIGNETOS_CLEAR_RETURN() __asm__ volatile("cmv ca0, cnull" ::: "ca0")
-
 // --- Virtual memory --------------------------------------------------------
-
-// Marshalling only. Neither call has a status channel, so the detailed
-// reason is discarded: allocate reports failure as NULL, deallocate
-// reports nothing at all.
 
 extern "C" capability_t sys_vm_allocate(capability_compartment_t comp,
                                         capability_quota_vm_t mem_quota,
@@ -176,11 +167,11 @@ extern "C" capability_t sys_vm_allocate(capability_compartment_t comp,
   return ::signetos::compartment::allocate(comp, mem_quota, size, flags);
 }
 
-extern "C" void sys_vm_deallocate(capability_compartment_t comp,
-                                  capability_quota_vm_t mem_quota,
-                                  capability_t mem_capability) {
-  ::signetos::compartment::deallocate(comp, mem_quota, mem_capability);
-  SIGNETOS_CLEAR_RETURN();
+extern "C" uint64_t sys_vm_deallocate(capability_compartment_t comp,
+                                      capability_quota_vm_t mem_quota,
+                                      capability_t mem_capability) {
+  return static_cast<uint64_t>(
+      ::signetos::compartment::deallocate(comp, mem_quota, mem_capability));
 }
 
 // NOTE: Implemented for now as a synchronous up-front memory copy; we will
@@ -289,12 +280,8 @@ extern "C" capability_compartment_t sys_compartment_create(
   return comp;
 }
 
-// Marshalling only. This call has no status channel either, so a
-// refusal (a handle that is not genuine, one already destroyed, or one some
-// thread is still inside) is silent.
-extern "C" void sys_compartment_destroy(capability_compartment_t comp) {
-  ::signetos::compartment::destroy(comp);
-  SIGNETOS_CLEAR_RETURN();
+extern "C" uint64_t sys_compartment_destroy(capability_compartment_t comp) {
+  return static_cast<uint64_t>(::signetos::compartment::destroy(comp));
 }
 
 extern "C" Sentry sys_sentry(capability_compartment_t comp,
@@ -316,9 +303,9 @@ extern "C" capability_thread_t sys_thread_create(
   return ::signetos::thread::create(thread_mem_quota, stack_size, entry_point, initial_arg);
 }
 
-extern "C" void sys_thread_exit(int status) {
+extern "C" uint64_t sys_thread_exit(int status) {
   ::signetos::thread::exit(status);
-  SIGNETOS_CLEAR_RETURN();
+  return 0;
 }
 
 extern "C" uint64_t sys_thread_kill(capability_thread_t thread) {
@@ -346,9 +333,9 @@ extern "C" uint64_t sys_page_next(capability_data_t buf) {
   return ::signetos::vm::page_next(buf, ::signetos::thread::current_tid());
 }
 
-extern "C" void sys_page_done(capability_data_t buf) {
+extern "C" uint64_t sys_page_done(capability_data_t buf) {
   ::signetos::vm::page_done(buf);
-  SIGNETOS_CLEAR_RETURN();
+  return 0;
 }
 
 extern "C" uint64_t sys_page_test(uint64_t op, capability_t cap) {
