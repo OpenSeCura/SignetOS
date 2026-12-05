@@ -100,7 +100,7 @@ Capability bounded(T* p) {
 // zero inline (`T x{}`) would otherwise become a call to `memset`. This loop
 // stays a loop under -ffreestanding.
 void zero_bytes(void* p, size_t n) {
-  auto* d = static_cast<uint8_t*>(p);
+  auto* d = static_cast<volatile uint8_t*>(p);
   for (size_t i = 0; i < n; ++i) {
     d[i] = 0;
   }
@@ -217,6 +217,14 @@ struct Launcher {
     }
   }
 
+  void unoffer(const char* name) {
+    for (size_t i = 0; i < named_count; ++i) {
+      if (str_eq(named[i].name, name)) {
+        named[i].cap = nullptr;
+      }
+    }
+  }
+
   Capability service(const char* name) const {
     for (size_t i = 0; i < named_count; ++i) {
       if (str_eq(named[i].name, name)) {
@@ -232,6 +240,12 @@ struct Launcher {
     using Fn = decltype(&sys_quota_vm_derive);
     return syscall::call<Fn>(invoke, gate_q_derive, mem_quota, bytes,
                              kAdminPerms);
+  }
+
+  Capability vm_quota_spend(size_t bytes) const {
+    using Fn = decltype(&sys_quota_vm_derive);
+    return syscall::call<Fn>(invoke, gate_q_derive, mem_quota, bytes,
+                             static_cast<uint32_t>(perms::Load));
   }
 
   // Gives back a VM quota of `vm_quota`'s that nothing came to use.
@@ -275,11 +289,9 @@ struct Launcher {
     Capability dma = syscall::call<Fn>(invoke, gate_vm_alloc, self_comp,
                                        mem_quota, static_cast<size_t>(bytes),
                                        FLAG_DMA);
-    if (!capability_is_valid(dma)) {
-      return nullptr;
-    }
-    dma_arenas[dma_arena_count++] = dma;
-    return dma;
+    const size_t slot = dma_arena_count++;
+    dma_arenas[slot] = capability_is_valid(dma) ? dma : nullptr;
+    return dma_arenas[slot];
   }
 
   template <typename Result = int64_t, typename... Args>
@@ -409,12 +421,8 @@ struct Launcher {
         return q;
       }
       case init::MANIFEST_ROOT:
-        switch (e.count) {
-          case init::ROOT_VM: return mem_quota;
-          case init::ROOT_THREAD_MEM: return thread_quota;
-          case init::ROOT_SCHED: return root_sched;
-          default: return nullptr;
-        }
+        // Never grant ambient unbounded root quotas via manifest requests.
+        return nullptr;
       case init::MANIFEST_DIR:
       case init::MANIFEST_FILE:
       case init::MANIFEST_QUOTA_DISK:
@@ -492,9 +500,13 @@ struct Launcher {
       return r;
     }
     // The VM quota comes first: it is what a QUOTA_VM entry is given.
-    const size_t vm_bytes =
-        (m.vm_bytes != 0 ? static_cast<size_t>(m.vm_bytes) : 64 * 1024) +
-        extra_vm;
+    const size_t base_vm =
+        m.vm_bytes != 0 ? static_cast<size_t>(m.vm_bytes) : 64 * 1024;
+    if (extra_vm > ~size_t{0} - base_vm) {
+      warn(who, "VM quota request overflows");
+      return r;
+    }
+    const size_t vm_bytes = base_vm + extra_vm;
     r.quota = vm_quota(vm_bytes);
     if (!capability_is_valid(r.quota)) {
       warn(who, "no VM quota for it");
@@ -517,6 +529,8 @@ struct Launcher {
                             r.quota, seeds, image, 0, &r.comp, &r.sentry)) {
       warn(who, "could not be loaded");
       close_fs_seeds(m);
+      drop_vm_quota(r.quota);
+      r.quota = nullptr;
     }
     return r;
   }
@@ -604,9 +618,14 @@ extern "C" int64_t compartment_main(Capability arg) {
       rw[init::syscall_slot(syscall::Id::thread_create)];
   Capability gate_thread_exit = rw[init::syscall_slot(syscall::Id::thread_exit)];
   // Installs the interrupt handler's thread (irq.hpp, THE INTERRUPT HANDLER).
-  // Only `init` holds this gate.
+  // Only `init` holds this gate: clear it from the table immediately along
+  // with boot-only / unused gates so no service can request them.
   const Capability gate_trap_install =
       rw[init::syscall_slot(syscall::Id::trap_install)];
+  rw[init::syscall_slot(syscall::Id::trap_install)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::quota_vm_create_root)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::quota_thread_mem_create_root)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::cow)] = nullptr;
 #if defined(SIGNETOS_PAGING)
   // Turns paging on, once the shell is up. Out of the table at once, so that
   // no image can ask for it.
@@ -667,7 +686,11 @@ extern "C" int64_t compartment_main(Capability arg) {
     }
     Capability c = capability_set_address(all, base);
     c = capability_set_bounds(c, len);
-    return capability_is_valid(c) ? c : nullptr;
+    if (!capability_is_valid(c) || capability_get_base(c) != base ||
+        capability_get_length(c) != len) {
+      return nullptr;
+    }
+    return c;
   };
   L.uart_mmio = window(board.uart_base, board.uart_size);
   L.plic_mmio = window(board.plic_base, board.plic_size);
@@ -684,6 +707,7 @@ extern "C" int64_t compartment_main(Capability arg) {
   // drives the device and nothing else. From step 8 on it sleeps on its
   // interrupt, through the scheduler.
   const Started uart = L.start("uart", manifest->uart_img, 0);
+  L.uart_mmio = nullptr;
   // The first word to `uart` must be the console-input handshake: it mints
   // `uart.read` and `uart.irq` for whoever calls first and never again
   // (abi.hpp, `UartInterface`), and only the shell's manifest asks for
@@ -714,15 +738,32 @@ extern "C" int64_t compartment_main(Capability arg) {
   dma_if.virtio_count = static_cast<uint32_t>(board.virtio_count);
   dma_if.status = init::BLK_NO_DEVICE;
   dma_if.net_status = init::NIC_NO_DEVICE;
+  dma_if.npu_status = init::NPU_NO_DEVICE;
   if (capability_is_valid(dma.sentry)) {
     comp_invoke(dma.sentry, bounded(&dma_if));
   }
-  // Nobody after `dma` gets the device window or an arena.
+  // Nobody after `dma` gets the device window or an arena. Release unused DMA
+  // arenas and tear down the one-shot `dma` compartment now that descriptors
+  // are configured.
   L.virtio_mmio = nullptr;
+  if (dma_if.status == init::BLK_NO_DEVICE && L.dma_arena_count > 0) {
+    L.release(L.dma_arenas[0]);
+  }
+  if (dma_if.net_status == init::NIC_NO_DEVICE && L.dma_arena_count > 1) {
+    L.release(L.dma_arenas[1]);
+  }
+  if (dma_if.npu_status == init::NPU_NO_DEVICE && L.dma_arena_count > 2) {
+    L.release(L.dma_arenas[2]);
+  }
   for (size_t i = 0; i < Launcher::DMA_ARENAS_MAX; ++i) {
     L.dma_arenas[i] = nullptr;
   }
   L.dma_arena_count = Launcher::DMA_ARENAS_MAX;
+  if (capability_is_valid(dma.comp)) {
+    using FnDestroy = decltype(&sys_compartment_destroy);
+    syscall::call<FnDestroy>(invoke, L.gate_comp_destroy, dma.comp);
+  }
+  L.drop_vm_quota(dma.quota);
 
   // =========================================================================
   // 3. `blk`: the block driver
@@ -773,17 +814,18 @@ extern "C" int64_t compartment_main(Capability arg) {
                                    ~(vm::PAGE_SIZE - 1);
   const Started fs = L.start("fs", manifest->fs_img,
                              static_cast<size_t>(block_map_bytes));
-  // Nobody after `fs` gets its sealing authorities: with one, an image could
-  // seal a handle record of its own making -- `/` with every right -- and
-  // `fs` would take it. Every image from here on is read off the disk.
+  // Nobody after `fs` gets raw block-device access or `fs`'s sealing
+  // authorities. Every image from here on is read off the disk.
+  L.unoffer("blk.read");
+  L.unoffer("blk.write");
   rw[init::RW_SLOT_SEAL_FS_FILE] = nullptr;
   rw[init::RW_SLOT_SEAL_FS_DIR] = nullptr;
   rw[init::RW_SLOT_SEAL_FS_QUOTA] = nullptr;
   // fs mounts, and returns its entry points and handles on `/` and the root
-  // quota, paid for by init.
+  // quota, paid for by a tiny Load-only sub-quota (never the root VM quota).
   init::FsInterface fs_if;
   zero_bytes(&fs_if, sizeof(fs_if));  // too big for `{}` (see zero_bytes)
-  fs_if.memory_quota = L.mem_quota;
+  fs_if.memory_quota = L.vm_quota_spend(64 * 1024);
   fs_if.capacity_sectors = blk_if.capacity_sectors;
   fs_if.status = init::FS_NOT_MOUNTED;
   if (capability_is_valid(fs.sentry)) {
@@ -835,13 +877,8 @@ extern "C" int64_t compartment_main(Capability arg) {
   };
 
   publish("uart", uart.sentry);
-  // `fs` came up before `naming` existed, so its entry points are published
-  // on its behalf, under the names its clients (the shell, the programs the
-  // shell runs) ask for.
-  publish("fs", fs.sentry);
-  for (uint32_t i = 0; i < init::FS_CALLS; ++i) {
-    publish(init::FS_CALL_NAMES[i], fs_if.call[i]);
-  }
+  // `fs` entry points are published right after step 7 installs `fs`'s
+  // scheduler lock entries.
 
   // =========================================================================
   // 6. `sealer`
@@ -869,6 +906,13 @@ extern "C" int64_t compartment_main(Capability arg) {
   // Its manifest is the only one that asks for the PLIC: it owns device
   // interrupts as well as the CPU.
   const Started sched = L.start_file("sched.bin");
+  // Nobody after `sched` gets its sealing authority, PLIC window, or exclusive
+  // thread-dispatch / interrupt-wait gates.
+  rw[init::RW_SLOT_SEAL_SCHED] = nullptr;
+  L.plic_mmio = nullptr;
+  rw[init::syscall_slot(syscall::Id::thread_switch)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::thread_tid)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::trap_wait)] = nullptr;
   // `sched` hands back the root `quota_sched` handle, its dispatcher entry
   // point, its interrupt entry and `irq_route`; it publishes its operations
   // ("sched.*") itself.
@@ -883,7 +927,6 @@ extern "C" int64_t compartment_main(Capability arg) {
     comp_invoke(sched.sentry, bounded(&sched_if));
   }
   L.root_sched = sched_if.root_quota;
-  L.offer("sched", sched.sentry);
   // Every interrupt goes to the scheduler, and to nobody else: it wakes a
   // thread of its own on its interrupt entry, which this hart holds from the
   // install on, so nothing ever switches to it (thread.hpp, THE INTERRUPT
@@ -912,7 +955,7 @@ extern "C" int64_t compartment_main(Capability arg) {
 
   // Scheduler nodes are paid for by their creator: this quota funds the
   // nodes `init` derives for QUOTA_SCHED entries (the shell's, step 9).
-  L.sched_node_funding = L.vm_quota(64 * 1024);
+  L.sched_node_funding = L.vm_quota_spend(64 * 1024);
 
   // `fs` waits for its lock in the scheduler from now on (fs.cpp, ONE CALLER
   // AT A TIME); until now `init` was its only caller. This is the one call
@@ -926,6 +969,11 @@ extern "C" int64_t compartment_main(Capability arg) {
       say("[init]     WARNING: fs has no scheduler lock entries; a second "
           "caller will get FS_BUSY\n");
     }
+  }
+  // Publish `fs.*` only once its lock entries are installed.
+  publish("fs", fs.sentry);
+  for (uint32_t i = 0; i < init::FS_CALLS; ++i) {
+    publish(init::FS_CALL_NAMES[i], fs_if.call[i]);
   }
 
   // =========================================================================
@@ -987,6 +1035,7 @@ extern "C" int64_t compartment_main(Capability arg) {
   // is started is never complete, and freed memory does not come back.
   {
     const Started sweeper = L.start_file("sweeper.bin");
+    rw[init::syscall_slot(syscall::Id::revoke_step)] = nullptr;
     const bool up = capability_is_valid(sweeper.sentry) &&
                     comp_invoke(sweeper.sentry, nullptr) == 0;
     init::ManifestEntry node;
@@ -1027,9 +1076,10 @@ extern "C" int64_t compartment_main(Capability arg) {
       }
     }
   }
-  // The authorities go to nobody else, as with the sealer's.
+  // The authorities and `revoke` gate go to nobody else.
   rw[init::RW_SLOT_SEAL_QUOTA_HEAP] = nullptr;
   rw[init::RW_SLOT_SEAL_HEAP_ALLOC] = nullptr;
+  rw[init::syscall_slot(syscall::Id::revoke)] = nullptr;
 
   // -------------------------------------------------------------------------
   // The network (`nic` and `net`)
@@ -1055,12 +1105,14 @@ extern "C" int64_t compartment_main(Capability arg) {
   L.offer("nic.recv", nic_if.recv);
 
   const Started net = L.start_file("net.bin");
+  L.unoffer("nic.send");
+  L.unoffer("nic.recv");
   rw[init::RW_SLOT_SEAL_NET_QUOTA] = nullptr;
   rw[init::RW_SLOT_SEAL_NET_REACH] = nullptr;
   rw[init::RW_SLOT_SEAL_NET_SOCKET] = nullptr;
   init::NetInterface net_if;
   zero_bytes(&net_if, sizeof(net_if));
-  net_if.memory_quota = L.mem_quota;
+  net_if.memory_quota = L.vm_quota_spend(64 * 1024);
   net_if.timebase_hz = board.timebase_hz;
   net_if.ip = 0x0a00020f;       // 10.0.2.15 (QEMU user network)
   net_if.netmask = 0xffffff00;  // /24
@@ -1083,7 +1135,6 @@ extern "C" int64_t compartment_main(Capability arg) {
   for (uint32_t i = 0; i < init::NET_CALLS; ++i) {
     publish(init::NET_CALL_NAMES[i], net_if.call[i]);
   }
-  Capability net_rx_thread = nullptr;
   if (net_if.status == init::NET_OK &&
       sealing::is_sealed_as(OType::EntryPoint, net_if.rx_thread)) {
     const uint32_t nq = (net_if.queues >= 1 && net_if.queues <= init::NET_MAX_QUEUES)
@@ -1101,7 +1152,6 @@ extern "C" int64_t compartment_main(Capability arg) {
                           ? thread_create(rx_quota, 32 * 1024, net_if.rx_thread,
                                           nullptr)
                           : nullptr;
-      if (q == 0) net_rx_thread = th;
       if (!capability_is_valid(th) || !capability_is_valid(rx_node) ||
           !capability_is_valid(sched_thread_register) ||
           ::signetos::user::invoke<int64_t>(invoke, sched_thread_register, th,
@@ -1161,6 +1211,8 @@ extern "C" int64_t compartment_main(Capability arg) {
   // table (step 11), so the shell is their long-lived holder. All of it is
   // granted by `Launcher::grant` as the image starts; what is left here is
   // its one-time setup and its thread.
+  // All services are started; nobody else gets `naming.publish`.
+  L.unoffer("naming.publish");
   const Started shell = L.start_file("shell.bin");
   const uint64_t timebase_hz = board.timebase_hz;
   Capability hz_cap = capability_and_perms(
@@ -1241,64 +1293,20 @@ extern "C" int64_t compartment_main(Capability arg) {
 #endif
 
   // =========================================================================
-  // 10. Record all provisioned handles in `init`'s capability table
+  // 10. Hand the scheduler's dispatcher entry to the kernel and scrub `init`
   // =========================================================================
-  rw[init::RW_SLOT_UART_QUOTA] = uart.quota;
-  rw[init::RW_SLOT_UART_COMP] = uart.comp;
-  rw[init::RW_SLOT_UART_SENTRY] = uart.sentry;
-  rw[init::RW_SLOT_NAMING_QUOTA] = naming.quota;
-  rw[init::RW_SLOT_NAMING_COMP] = naming.comp;
-  rw[init::RW_SLOT_NAMING_SENTRY] = naming.sentry;
-  rw[init::RW_SLOT_SCHED_QUOTA] = sched.quota;
-  rw[init::RW_SLOT_SCHED_COMP] = sched.comp;
-  rw[init::RW_SLOT_SCHED_SENTRY] = sched.sentry;
-  rw[init::RW_SLOT_FS_QUOTA] = fs.quota;
-  rw[init::RW_SLOT_FS_COMP] = fs.comp;
-  rw[init::RW_SLOT_FS_SENTRY] = fs.sentry;
-  rw[init::RW_SLOT_SHELL_VM_QUOTA] = shell.quota;
-  rw[init::RW_SLOT_SHELL_T_QUOTA] = L.shell_t_quota;
-  rw[init::RW_SLOT_SHELL_COMP] = shell.comp;
-  rw[init::RW_SLOT_SHELL_SENTRY] = shell.sentry;
-  rw[init::RW_SLOT_SHELL_THREAD] = shell_thread;
-  rw[init::RW_SLOT_NAMING_PUBLISH] = naming_publish;
-  rw[init::RW_SLOT_NAMING_LOOKUP] = naming_lookup;
-  rw[init::RW_SLOT_NAMING_PROOF] = lookup("uart");
-  rw[init::RW_SLOT_SCHED_NODE_FUNDING] = L.sched_node_funding;
-  rw[init::RW_SLOT_SHELL_SCHED_QUOTA] = L.shell_sched_quota;
-  rw[init::RW_SLOT_BLK_QUOTA] = blk.quota;
-  rw[init::RW_SLOT_BLK_COMP] = blk.comp;
-  rw[init::RW_SLOT_BLK_SENTRY] = blk.sentry;
-  rw[init::RW_SLOT_SEALER_QUOTA] = sealer.quota;
-  rw[init::RW_SLOT_SEALER_COMP] = sealer.comp;
-  rw[init::RW_SLOT_SEALER_SENTRY] = sealer.sentry;
-  rw[init::RW_SLOT_NIC_QUOTA] = nic.quota;
-  rw[init::RW_SLOT_NIC_COMP] = nic.comp;
-  rw[init::RW_SLOT_NIC_SENTRY] = nic.sentry;
-  rw[init::RW_SLOT_NET_QUOTA] = net.quota;
-  rw[init::RW_SLOT_NET_COMP] = net.comp;
-  rw[init::RW_SLOT_NET_SENTRY] = net.sentry;
-  rw[init::RW_SLOT_NET_RX_THREAD] = net_rx_thread;
-  // Read back by the kernel once this thread exits (`init::launch` step 6).
-  rw[init::RW_SLOT_SCHED_RUN] = sched_run;
-
+  // Read back and cleared by the kernel once this thread exits
+  // (`kernel/init.cpp` step 6). Every other slot in `init`'s table and static
+  // scratch buffers is wiped before exiting.
   say("[init]     All core compartments provisioned and verified.\n");
 
-  // =========================================================================
-  // 11. Scrub: nothing runs in `init` after this thread exits, so nothing
-  //     here may still be able to act. Every seed the kernel gave it -- the
-  //     root VM quota, every kernel gate, every IRQ authority,
-  //     the root thread-memory quota and the sealing authorities -- is
-  //     cleared from the table, and the launcher's copies of everything it
-  //     granted with them. What stays is inert without a gate: the handles
-  //     recorded in step 10 and `RW_SLOT_SCHED_RUN`, which the kernel reads
-  //     next. The locals this thread still holds die with its stack.
-  // =========================================================================
-  // init's handles on `/` and the root quota stay open: every fs handle it
-  // granted was opened through them.
-  for (size_t s = compartment::RW_SLOT_SEED_BASE; s < init::RW_SLOT_SCHED_RUN;
-       ++s) {
+  const size_t total_slots =
+      capability_get_length(reinterpret_cast<Capability>(rw)) /
+      sizeof(Capability);
+  for (size_t s = compartment::RW_SLOT_SEED_BASE; s < total_slots; ++s) {
     rw[s] = nullptr;
   }
+  rw[init::RW_SLOT_SCHED_RUN] = sched_run;
   zero_bytes(&s_launcher, sizeof(s_launcher));
   zero_bytes(&s_seeds[0], sizeof(s_seeds));
 
