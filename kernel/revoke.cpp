@@ -57,9 +57,10 @@ uint64_t s_cursor = 0;
 // (SWAP).
 bool s_waiting = false;
 
-// True from the moment a hart has decided to start a sweep until it has
-// (SEVERAL HARTS): it lets go of `s_lock` to stop the others, and nobody
-// else starts one meanwhile. Nothing else about the sweep has changed yet.
+// True while a hart owns `smp::stop_others()` (either starting a sweep or
+// shooting down remote TLBs during reclaim). It drops `s_lock` around the
+// stop, and this flag stops another hart from completing or starting a sweep
+// meanwhile.
 bool s_starting = false;
 
 // The pages a sweep's start keeps (`begin_locked`). Under `s_lock`.
@@ -321,26 +322,16 @@ void complete_locked() {
 }
 
 // Completes the running sweep if none of its work is left: no stale page,
-// and no check of swap. True if it did. Caller holds `s_lock`.
+// no in-flight reclaim shootdown, and no check of swap. True if it did.
+// Caller holds `s_lock`.
 bool finish_locked() {
-  if (!running() || checking() || (s_waiting && vm::checks_pending())) {
+  if (!running() || checking() || s_starting ||
+      (s_waiting && vm::checks_pending())) {
     return false;
   }
   s_waiting = false;
   complete_locked();
   return true;
-}
-
-// No page is stale any more, so every capability in RAM that pointed into
-// memory freed before the sweep started has lost its tag. Capabilities on
-// disk have not been seen (SWAP): if there are any, the pager reads them
-// back to be checked, and the sweep waits. Either way the quarantined pages
-// are unmapped and their frames freed now; with paging their addresses stay
-// Held until the sweep is complete. Caller holds `s_lock`.
-void end_checking_locked() {
-  __atomic_store_n(&g_checking, false, __ATOMIC_RELEASE);
-  s_waiting = vm::start_checks();
-  vm::reclaim_quarantined();
 }
 
 // A SWEEP, its start. The pages kept across the step are the ones the code
@@ -448,9 +439,12 @@ uint64_t start() {
       Locked hold(s_lock);
       __atomic_store_n(&g_started, epoch, __ATOMIC_RELEASE);
       begin_locked();
-      s_starting = false;
     }
     smp::release_others();
+    {
+      Locked hold(s_lock);
+      s_starting = false;
+    }
   }
   settle(completed);
   return epoch;
@@ -471,17 +465,42 @@ uint64_t query() {
 uint64_t step(size_t pages) {
   uint64_t completed = EPOCH_NONE;
   uint64_t left = STEP_IDLE;
+  bool do_reclaim = false;
   {
     Locked hold(s_lock);
     // At least one page, so that every call gets somewhere.
     const size_t n = pages == 0 ? 1 : pages < STEP_MAX ? pages : STEP_MAX;
-    if (checking() && vm::check_some(&s_cursor, n)) {
-      end_checking_locked();
+    if (checking() && !s_starting && vm::check_some(&s_cursor, n)) {
+      __atomic_store_n(&g_checking, false, __ATOMIC_RELEASE);
+      s_starting = true;
+      do_reclaim = true;
+    } else {
+      if (finish_locked()) {
+        completed = g_completed;
+      }
+      left = !running() ? STEP_IDLE
+                        : (checking() || s_starting) ? STEP_MORE : STEP_WAIT;
     }
-    if (finish_locked()) {
-      completed = g_completed;
+  }
+  if (do_reclaim) {
+    // Stop other harts around unmapping quarantined pages so every remote hart
+    // executes `sfence.vma` + `fence.i` (in `__signetos_stop_here`) before any
+    // reclaimed virtual address can be reused.
+    smp::stop_others();
+    {
+      Locked hold(s_lock);
+      s_waiting = vm::start_checks();
+      vm::reclaim_quarantined();
     }
-    left = !running() ? STEP_IDLE : checking() ? STEP_MORE : STEP_WAIT;
+    smp::release_others();
+    {
+      Locked hold(s_lock);
+      s_starting = false;
+      if (finish_locked()) {
+        completed = g_completed;
+      }
+      left = !running() ? STEP_IDLE : checking() ? STEP_MORE : STEP_WAIT;
+    }
   }
   settle(completed);
   return left;

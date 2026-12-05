@@ -194,6 +194,7 @@ __signetos_stop_here:
     or      t3, t3, t1
     csrw    mstatus, t3                 /* this hart follows */
     sfence.vma zero, zero
+    fence.i
     caddi   ct3, ca0, STOP_RESUMED
     li      t0, 1
     amoadd.d zero, t0, (ct3)            /* resumed += 1 */
