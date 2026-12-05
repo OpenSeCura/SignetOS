@@ -59,23 +59,31 @@ struct Given {
 // Loads the image into the compartment, and returns the image's entry point,
 // or null.
 Capability load(const Given& g) {
-  const init::CompartmentImageHeader* hdr = init::image_header(g.image);
-  if (hdr == nullptr) {
+  const init::CompartmentImageHeader* hdr_ptr = init::image_header(g.image);
+  if (hdr_ptr == nullptr) {
+    return nullptr;
+  }
+  // Snapshot the header once so concurrent modification of the caller's image
+  // buffer cannot change sizes or offsets mid-load.
+  const init::CompartmentImageHeader hdr = *hdr_ptr;
+  if (hdr.magic != init::COMPARTMENT_IMAGE_MAGIC) {
     return nullptr;
   }
 
   using FnAlloc = decltype(&sys_vm_allocate);
   const Capability memory =
       syscall::call<FnAlloc>(g.invoke_gate, g.alloc_gate, g.self, g.quota,
-                             init::image_alloc_size(hdr, g.image), 0);
+                             init::image_alloc_size(&hdr, g.image), 0);
   if (!capability_is_valid(memory)) {
     return nullptr;
   }
-  init::image_install(memory, g.image, hdr);
+  if (!init::image_install(memory, g.image, &hdr)) {
+    return nullptr;
+  }
 
   // The entry point, and so the compartment's `pcc`, covers `[0, got_end)`
   // only: its code and read-only data, never its `.data` or `.bss`.
-  const Capability code = init::image_code_window(memory, hdr);
+  const Capability code = init::image_code_window(memory, &hdr);
   if (!capability_is_valid(code)) {
     return nullptr;
   }
@@ -93,7 +101,7 @@ Capability load(const Given& g) {
   // this compartment would enter the image's own handler, which sees every
   // register, and so everything this function holds.
   Capability handler = nullptr;
-  if (!init::image_fault_handler(code, hdr->fault_handler, &handler)) {
+  if (!init::image_fault_handler(code, hdr.fault_handler, &handler)) {
     return nullptr;
   }
   using FnFaultInstall = decltype(&sys_fault_install);
@@ -115,27 +123,30 @@ extern "C" Capability compartment_main() {
   Capability* table = nullptr;
   __asm__ volatile("cmv %0, cgp" : "=C"(table));
 
-  // Taking the image out of its slot is what makes the image load only once:
-  // a second call, even one made at the same time, finds the slot empty and
-  // changes nothing. (Slots 1 to 6 stay the loader's for good.)
-  const Capability image = __atomic_exchange_n(
-      &table[compartment::SLOT_LOADER_IMAGE], nullptr, __ATOMIC_ACQ_REL);
-  if (!capability_is_valid(image)) {
+  // Taking `SLOT_LOADER_INVOKE` (always populated by `loader::prepare`) claims
+  // the single load attempt atomically, so slots 1..6 are always scrubbed even
+  // when `SLOT_LOADER_IMAGE` arrived untagged (e.g. sealed or local).
+  const Capability invoke_gate = __atomic_exchange_n(
+      &table[compartment::SLOT_LOADER_INVOKE], nullptr, __ATOMIC_ACQ_REL);
+  if (!capability_is_valid(invoke_gate)) {
     return nullptr;
   }
 
   // The rest comes out of the table too, before anything that could fail or
   // fault: whatever happens from here on, the image never finds it there.
   const Given g = {table[compartment::SLOT_SELF],
-                   table[compartment::SLOT_LOADER_INVOKE],
+                   invoke_gate,
                    table[compartment::SLOT_LOADER_VM_ALLOCATE],
                    table[compartment::SLOT_LOADER_SENTRY],
                    table[compartment::SLOT_LOADER_FAULT_INSTALL],
-                   image,
+                   table[compartment::SLOT_LOADER_IMAGE],
                    table[compartment::SLOT_LOADER_QUOTA]};
   for (size_t slot = compartment::SLOT_LOADER_INVOKE;
        slot < compartment::RW_SLOT_SEED_BASE; ++slot) {
     table[slot] = nullptr;
+  }
+  if (!capability_is_valid(g.image)) {
+    return nullptr;
   }
   return load(g);
 }

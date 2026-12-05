@@ -88,7 +88,10 @@ static_assert(sizeof(CompartmentImageHeader) == 96,
 // `kernel/boot_images.S`).
 inline const CompartmentImageHeader* image_header(Capability img_cap) {
   if (!capability_is_valid(img_cap) ||
+      __builtin_cheri_sealed_get(img_cap) != 0 ||
+      !capability_has_perms(img_cap, perms::Load) ||
       capability_get_address(img_cap) != capability_get_base(img_cap) ||
+      (capability_get_base(img_cap) & 7u) != 0 ||
       capability_get_length(img_cap) < sizeof(CompartmentImageHeader)) {
     return nullptr;
   }
@@ -153,49 +156,67 @@ inline size_t image_alloc_size(const CompartmentImageHeader* hdr,
 // capabilities before the entry capability is narrowed to `CodeRx`.
 // Shared by the kernel (`init::launch`, `loader::init`) and the loader
 // (`boot/loader.cpp`).
-inline void image_install(Capability code_mem, Capability img_cap,
+inline bool image_install(Capability code_mem, Capability img_cap,
                           const CompartmentImageHeader* hdr) {
   const size_t img_len = capability_get_length(img_cap);
+  const uint64_t alloc_base = capability_get_base(code_mem);
+  const uint64_t alloc_len = capability_get_length(code_mem);
+  if (hdr == nullptr || img_len > alloc_len || hdr->got_end > alloc_len ||
+      hdr->cap_relocs_start > hdr->cap_relocs_end ||
+      hdr->cap_relocs_end > img_len ||
+      (hdr->cap_relocs_start & 7u) != 0 ||
+      ((hdr->cap_relocs_end - hdr->cap_relocs_start) % 40) != 0) {
+    return false;
+  }
+
   const auto* src = reinterpret_cast<const uint8_t*>(img_cap);
   auto* dst = reinterpret_cast<uint8_t*>(code_mem);
   for (size_t i = 0; i < img_len; ++i) {
     dst[i] = src[i];
   }
 
-  const uint64_t alloc_base = capability_get_base(code_mem);
-  const uint64_t alloc_len = capability_get_length(code_mem);
-  uint64_t reloc_off = hdr->cap_relocs_start;
-  while (reloc_off + 40 <= hdr->cap_relocs_end && reloc_off + 40 <= img_len) {
-    const auto* rec = reinterpret_cast<const uint64_t*>(src + reloc_off);
+  // Parse `__cap_relocs` from our private copy in `code_mem` (never from
+  // `img_cap`) so a concurrent writer to the caller's buffer cannot mutate
+  // records between copy and relocation.
+  const uint64_t code_end = alloc_base + hdr->got_end;
+  for (uint64_t reloc_off = hdr->cap_relocs_start;
+       reloc_off < hdr->cap_relocs_end; reloc_off += 40) {
+    const auto* rec = reinterpret_cast<const uint64_t*>(dst + reloc_off);
     const uint64_t cap_loc = rec[0];
     const uint64_t obj_base = rec[1];
     const uint64_t addend = rec[2];
     const uint64_t obj_size = rec[3];
 
-    if (cap_loc + sizeof(Capability) <= alloc_len &&
-        (cap_loc & (sizeof(Capability) - 1)) == 0) {
-      auto* slot = reinterpret_cast<Capability*>(
-          capability_set_address(code_mem, alloc_base + cap_loc));
-      if (obj_base == 0 && obj_size == 0) {
-        *slot = nullptr;
-      } else if (obj_base <= alloc_len) {
-        Capability target =
-            capability_set_address(code_mem, alloc_base + obj_base);
-        if (obj_size > 0 && obj_base + obj_size <= alloc_len) {
-          target = capability_set_bounds(target, obj_size);
-        }
-        target = capability_set_address(target, alloc_base + obj_base + addend);
-        // Nothing in the executable prefix (`image_code_window`) may be
-        // written: a compartment must not be able to change what it can
-        // execute, and the loader's one copy is run by every compartment.
-        if (obj_base < hdr->got_end) {
-          target = capability_and_perms(target, perms::ReadOnly);
-        }
-        *slot = target;
-      }
+    if (cap_loc > alloc_len || alloc_len - cap_loc < sizeof(Capability) ||
+        (cap_loc & (sizeof(Capability) - 1)) != 0) {
+      return false;
     }
-    reloc_off += 40;
+    auto* slot = reinterpret_cast<Capability*>(
+        capability_set_address(code_mem, alloc_base + cap_loc));
+    if (obj_base == 0 && obj_size == 0) {
+      *slot = nullptr;
+      continue;
+    }
+    if (obj_base > alloc_len || obj_size == 0 ||
+        obj_size > alloc_len - obj_base) {
+      return false;
+    }
+    Capability target =
+        capability_set_address(code_mem, alloc_base + obj_base);
+    target = capability_set_bounds(target, obj_size);
+    if (!capability_is_valid(target)) {
+      return false;
+    }
+    // Nothing overlapping the executable prefix `[alloc_base, code_end)` may
+    // remain writable, including when CHERI outward bounds rounding pulls
+    // `target`'s base below `code_end`.
+    if (obj_base < hdr->got_end || capability_get_base(target) < code_end) {
+      target = capability_and_perms(target, perms::ReadOnly);
+    }
+    target = capability_set_address(target, alloc_base + obj_base + addend);
+    *slot = target;
   }
+  return true;
 }
 
 // Read-only bootstrap manifest passed to `init` in `ca0` (`initial_arg`).

@@ -67,7 +67,9 @@ void init(Capability system_quota) {
   if (!capability_is_valid(memory)) {
     debug::panic("loader: no memory for the loader");
   }
-  init::image_install(memory, image, hdr);
+  if (!init::image_install(memory, image, hdr)) {
+    debug::panic("loader: invalid relocations in embedded loader image");
+  }
   __asm__ volatile("fence.i" ::: "memory");
 
   // Nor may it reach anything writable: every capability its relocations

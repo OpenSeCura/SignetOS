@@ -77,7 +77,9 @@ Capability load_image_kernel(Capability target_comp, Capability target_quota,
     return fail_with(out_status, Status::CodeAllocFailed);
   }
 
-  image_install(code_mem, img_cap, hdr);
+  if (!image_install(code_mem, img_cap, hdr)) {
+    return fail_with(out_status, Status::InvalidCapability);
+  }
 
   // Entry (and so the compartment's `pcc`) covers `[0, got_end)` only.
   Capability code = image_code_window(code_mem, hdr);
