@@ -1036,8 +1036,13 @@ extern "C" int64_t compartment_main(Capability arg) {
   {
     const Started sweeper = L.start_file("sweeper.bin");
     rw[init::syscall_slot(syscall::Id::revoke_step)] = nullptr;
+    Capability sweeper_stop = nullptr;
     const bool up = capability_is_valid(sweeper.sentry) &&
-                    comp_invoke(sweeper.sentry, nullptr) == 0;
+                    comp_invoke(sweeper.sentry, bounded(&sweeper_stop)) == 0 &&
+                    sealing::is_sealed_as(OType::EntryPoint, sweeper_stop);
+    if (up) {
+      L.offer("sweeper.stop", sweeper_stop);
+    }
     init::ManifestEntry node;
     zero_bytes(&node, sizeof(node));
     node.kind = init::MANIFEST_QUOTA_SCHED;

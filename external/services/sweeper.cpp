@@ -67,13 +67,8 @@ namespace {
   M_SYSCALL(X, SYS_SENTRY, sentry)                           \
   M_SERVICE(X, UART_SENTRY, "uart")                          \
   M_SERVICE(X, SCHED_BLOCK, "sched.block")                   \
-  M_SERVICE(X, NAMING_PUBLISH, "naming.publish")             \
   SWEEPER_STRESS_MANIFEST(X)
 SIGNETOS_MANIFEST(SWEEPER_MANIFEST, 64 * 1024)
-
-// Runtime slot: the entry point minted at startup.
-constexpr size_t SLOT_STOP_ENTRY =
-    compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 0;
 
 // Pages asked for in one call. A call runs with interrupts masked, as every
 // kernel call does, so this is how long the machine goes without one.
@@ -88,7 +83,7 @@ constexpr size_t PAGES_PER_STEP = 16;
 constexpr uint64_t IDLE_US = 20'000;
 #endif
 
-bool s_online = false;
+uint32_t s_state = 0;  // 0 = uninit, 1 = init/ready, 2 = loop running
 bool s_stop = false;
 
 }  // namespace
@@ -101,39 +96,58 @@ extern "C" int64_t sweeper_stop_entry() {
 }
 
 extern "C" int64_t compartment_main(Capability arg) {
-  (void)arg;
   Capability* rw = rw_table();
   const Capability gate_invoke = rw[SLOT_SYS_COMP_INVOKE];
   const Capability gate_step = rw[SLOT_SYS_REVOKE_STEP];
   const Capability uart_sentry = rw[SLOT_UART_SENTRY];
   const Capability sched_block = rw[SLOT_SCHED_BLOCK];
 
-  if (!s_online) {
+  uint32_t expected = 0;
+  if (__atomic_compare_exchange_n(&s_state, &expected, 1u, false,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     const Capability self_comp = rw[compartment::SLOT_SELF];
     const Capability gate_sentry = rw[SLOT_SYS_SENTRY];
-    const Capability naming_publish = rw[SLOT_NAMING_PUBLISH];
-    if (!sealing::is_entry(gate_invoke) ||
+    constexpr uint64_t kOutPerms = perms::Store | perms::StoreCapability;
+    const bool arg_ok =
+        capability_is_valid(arg) && !sealing::is_sealed(arg) &&
+        capability_has_perms(arg, kOutPerms) &&
+        capability_get_address(arg) >= capability_get_base(arg) &&
+        capability_get_address(arg) - capability_get_base(arg) <=
+            capability_get_length(arg) &&
+        (capability_get_address(arg) & (sizeof(Capability) - 1)) == 0 &&
+        capability_get_length(arg) -
+                (capability_get_address(arg) - capability_get_base(arg)) >=
+            sizeof(Capability);
+    if (!arg_ok || !sealing::is_sealed_as(OType::Compartment, self_comp) ||
+        !sealing::is_entry(gate_invoke) ||
         !sealing::is_sealed_as(OType::EntryPoint, gate_step) ||
         !sealing::is_sealed_as(OType::EntryPoint, gate_sentry) ||
-        !sealing::is_sealed_as(OType::EntryPoint, sched_block) ||
-        !sealing::is_sealed_as(OType::EntryPoint, naming_publish)) {
+        !sealing::is_sealed_as(OType::EntryPoint, sched_block)) {
+      __atomic_store_n(&s_state, 0u, __ATOMIC_RELEASE);
       return -1;
     }
     const Capability stop = mint_entry(
         gate_invoke, gate_sentry, self_comp,
         reinterpret_cast<const void*>(&sweeper_stop_entry));
-    if (!sealing::is_sealed_as(OType::EntryPoint, stop) ||
-        publish_name(gate_invoke, naming_publish, "sweeper.stop", stop) !=
-            init::NAMING_OK) {
+    if (!sealing::is_sealed_as(OType::EntryPoint, stop)) {
+      __atomic_store_n(&s_state, 0u, __ATOMIC_RELEASE);
       print(gate_invoke, uart_sentry,
-            "[sweeper]  WARNING: could not mint or publish sweeper.stop\n");
+            "[sweeper]  WARNING: could not mint sweeper.stop\n");
       return -1;
     }
-    rw[SLOT_STOP_ENTRY] = stop;
-    s_online = true;
-    print(gate_invoke, uart_sentry,
-          "[sweeper]  Revocation sweeper online: sweeper.stop published\n");
+    // Hand `sweeper.stop` privately to `init` instead of global `naming`, and
+    // drop `sys_sentry` now that startup minting is done.
+    *reinterpret_cast<Capability*>(arg) = stop;
+    rw[SLOT_SYS_SENTRY] = nullptr;
+    print(gate_invoke, uart_sentry, "[sweeper]  Revocation sweeper online\n");
     return 0;
+  }
+
+  // Only one thread may run the sweep loop.
+  expected = 1u;
+  if (!__atomic_compare_exchange_n(&s_state, &expected, 2u, false,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return -1;
   }
 
   using FnStep = decltype(&sys_revoke_step);
