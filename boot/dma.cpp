@@ -135,21 +135,39 @@ bool s_called = false;
 inline void fence() { __asm__ volatile("fence rw, rw" ::: "memory"); }
 void out(const char* msg) { print(s_gate_invoke, s_uart, msg); }
 
+constexpr uint32_t RESET_SPIN_LIMIT = 1'000'000;
+
+bool reset_device(volatile uint32_t* r) {
+  r[R_STATUS / 4] = 0;
+  for (uint32_t i = 0; i < RESET_SPIN_LIMIT; ++i) {
+    if (r[R_STATUS / 4] == 0) return true;
+  }
+  return false;
+}
+
 Capability find_device(Capability window, uint64_t slot_bytes, uint32_t count,
                        uint32_t device_id, uint32_t* out_slot) {
-  if (!capability_is_valid(window) || slot_bytes < SLOT_MIN_BYTES) return nullptr;
+  if (!capability_is_valid(window) || sealing::is_sealed(window) ||
+      !capability_has_perms(window, perms::Load | perms::Store) ||
+      slot_bytes < SLOT_MIN_BYTES) {
+    return nullptr;
+  }
   const uint64_t base = capability_get_base(window);
   const uint64_t len = capability_get_length(window);
-  for (uint32_t slot = 0; slot < count; ++slot) {
+  const uint64_t max_slots = len / slot_bytes;
+  for (uint32_t slot = 0; slot < count && slot < max_slots; ++slot) {
     const uint64_t off = static_cast<uint64_t>(slot) * slot_bytes;
-    if (off + slot_bytes > len) break;
     Capability c = capability_set_bounds(
         capability_set_address(window, base + off), slot_bytes);
+    if (!capability_is_valid(c) || capability_get_base(c) != base + off ||
+        capability_get_length(c) != slot_bytes) {
+      continue;
+    }
     const auto* r = reinterpret_cast<const volatile uint32_t*>(c);
     if (r[R_MAGIC / 4] == MAGIC_VIRT && r[R_DEVICE_ID / 4] == device_id) {
       if (r[R_VERSION / 4] != VERSION_MODERN) {
         out("[dma]      virtio device has legacy transport only; pass -global virtio-mmio.force-legacy=false\n");
-        return nullptr;
+        continue;
       }
       *out_slot = slot;
       return c;
@@ -167,8 +185,9 @@ void set_desc(volatile VirtqDesc* d, uint64_t addr, uint64_t len,
 }
 
 bool negotiate(volatile uint32_t* r, uint32_t want_lo, uint32_t* got_lo) {
-  r[R_STATUS / 4] = 0;
-  while (r[R_STATUS / 4] != 0) {}
+  if (!reset_device(r)) {
+    return false;
+  }
   r[R_STATUS / 4] = STATUS_ACKNOWLEDGE;
   r[R_STATUS / 4] = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
   r[R_DEVICE_FEATURES_SEL / 4] = 1;
@@ -227,7 +246,7 @@ uint64_t take_arena(Capability arena, size_t bytes, volatile uint8_t** out) {
   auto* p = reinterpret_cast<volatile uint8_t*>(
       capability_set_address(arena, capability_get_base(arena)));
   const uint64_t pa = *reinterpret_cast<volatile uint64_t*>(p);
-  if (pa == 0 || (pa & (PAGE - 1)) != 0) return 0;
+  if (pa == 0 || (pa & (PAGE - 1)) != 0 || bytes > ~0ULL - pa) return 0;
   auto* w = reinterpret_cast<volatile uint64_t*>(p);
   for (size_t i = 0; i < bytes / 8; ++i) w[i] = 0;
   *out = p;
@@ -287,13 +306,14 @@ void setup_blk(init::DmaInterface* iface, Capability window) {
   if (!setup_queue(regs, 0, init::DMA_QUEUE_SIZE, pa,
                    pa + A_BUF + init::DMA_BUF_AVAIL,
                    pa + A_BUF + init::DMA_BUF_USED)) {
+    if (!reset_device(regs)) iface->status = init::BLK_BUSY;
     out("[dma]      virtio-blk queue setup failed; block device disabled\n");
     return;
   }
   driver_ok(regs);
   Capability buf = nullptr, notify = nullptr;
   if (!driver_views(arena, PAGE, init::DMA_ARENA_BYTES, dev, &buf, &notify)) {
-    regs[R_STATUS / 4] = STATUS_FAILED;
+    if (!reset_device(regs)) iface->status = init::BLK_BUSY;
     out("[dma]      could not bound views for blk; block device disabled\n");
     return;
   }
@@ -397,16 +417,27 @@ void setup_net(init::DmaInterface* iface, Capability window) {
                      pa + (2 * q + 1) * NET_TABLE_BYTES,
                      pa + qp_off + init::NET_QP_TX_AVAIL,
                      pa + qp_off + init::NET_QP_TX_USED)) {
+      if (!reset_device(regs)) iface->net_status = init::NIC_BUSY;
       out("[dma]      virtio-net queue setup failed; network device disabled\n");
       return;
     }
   }
 
-  const uint16_t ctrl_q = static_cast<uint16_t>(2 * max_pairs);
+  const bool ctrl_valid = max_pairs > 0 && max_pairs < 0x8000;
+  const uint16_t ctrl_q = ctrl_valid ? static_cast<uint16_t>(2 * max_pairs) : 0;
   bool ctrl_ready = false;
-  if (queues > 1 && (lo & FEATURE_LO_NET_CTRL_VQ) != 0) {
+  if (queues > 1 && ctrl_valid && (lo & FEATURE_LO_NET_CTRL_VQ) != 0) {
     ctrl_ready = setup_queue(regs, ctrl_q, CTRL_Q_SIZE, pa + CTRL_DESC_OFF,
                              pa + CTRL_AVAIL_OFF, pa + CTRL_USED_OFF);
+    if (!ctrl_ready) {
+      // `setup_queue` wrote STATUS_FAILED; do not proceed to DRIVER_OK with a
+      // failed status bit.
+      if (!reset_device(regs)) iface->net_status = init::NIC_BUSY;
+      out("[dma]      virtio-net control queue setup failed; network device disabled\n");
+      return;
+    }
+  } else if (queues > 1) {
+    queues = 1;
   }
 
   const uint8_t fallback[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
@@ -423,7 +454,7 @@ void setup_net(init::DmaInterface* iface, Capability window) {
   Capability buf = nullptr, notify = nullptr;
   if (!driver_views(arena, init::NET_DESC_BYTES, init::NET_ARENA_BYTES, dev,
                     &buf, &notify)) {
-    regs[R_STATUS / 4] = STATUS_FAILED;
+    if (!reset_device(regs)) iface->net_status = init::NIC_BUSY;
     out("[dma]      could not bound views for nic; network device disabled\n");
     return;
   }
@@ -480,6 +511,7 @@ void setup_npu(init::DmaInterface* iface, Capability window) {
       !setup_queue(regs, 1, init::NPU_QUEUE_SIZE, pa + NPU_TABLE_BYTES,
                    pa + buf_off + init::NPU_TX_AVAIL,
                    pa + buf_off + init::NPU_TX_USED)) {
+    if (!reset_device(regs)) iface->npu_status = init::NPU_BUSY;
     out("[dma]      virtio-serial queue setup failed; NPU disabled\n");
     return;
   }
@@ -487,7 +519,7 @@ void setup_npu(init::DmaInterface* iface, Capability window) {
   Capability buf = nullptr, notify = nullptr;
   if (!driver_views(arena, init::NPU_DESC_BYTES, init::NPU_ARENA_BYTES, dev,
                     &buf, &notify)) {
-    regs[R_STATUS / 4] = STATUS_FAILED;
+    if (!reset_device(regs)) iface->npu_status = init::NPU_BUSY;
     out("[dma]      could not bound views for npu; NPU disabled\n");
     return;
   }
@@ -506,11 +538,20 @@ extern "C" int64_t compartment_main(Capability arg) {
   Capability* rw = rw_table();
   s_gate_invoke = rw[SLOT_SYS_COMP_INVOKE];
   s_uart = rw[SLOT_UART_SENTRY];
-  if (s_called) return init::BLK_BAD_REQUEST;
-  s_called = true;
+  if (__atomic_exchange_n(&s_called, true, __ATOMIC_ACQ_REL)) {
+    return init::BLK_BAD_REQUEST;
+  }
+  constexpr uint64_t kIfacePerms =
+      perms::Load | perms::Store | perms::StoreCapability;
   if (!capability_is_valid(arg) || sealing::is_sealed(arg) ||
-      !capability_has_perms(arg, perms::Load | perms::Store) ||
+      !capability_has_perms(arg, kIfacePerms) ||
+      capability_get_address(arg) != capability_get_base(arg) ||
+      (capability_get_address(arg) & (alignof(init::DmaInterface) - 1)) != 0 ||
       capability_get_length(arg) != sizeof(init::DmaInterface)) {
+    rw[SLOT_VIRTIO_MMIO] = nullptr;
+    rw[SLOT_DMA_ARENA] = nullptr;
+    rw[SLOT_NET_ARENA] = nullptr;
+    rw[SLOT_NPU_ARENA] = nullptr;
     return init::BLK_BAD_REQUEST;
   }
   auto* iface = reinterpret_cast<init::DmaInterface*>(arg);
@@ -535,6 +576,12 @@ extern "C" int64_t compartment_main(Capability arg) {
   setup_blk(iface, window);
   setup_net(iface, window);
   setup_npu(iface, window);
+
+  // Scrub raw MMIO and DMA arena capabilities now that descriptors are fixed.
+  rw[SLOT_VIRTIO_MMIO] = nullptr;
+  rw[SLOT_DMA_ARENA] = nullptr;
+  rw[SLOT_NET_ARENA] = nullptr;
+  rw[SLOT_NPU_ARENA] = nullptr;
   return iface->status;
 }
 
