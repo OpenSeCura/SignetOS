@@ -280,43 +280,34 @@ inline Capability lock_word_cap(uint64_t* word) {
 inline int64_t lock(Capability invoke_gate, Capability lock_wait,
                     uint64_t* word, uint64_t* waits = nullptr) {
   const uint64_t me = self_tid();
+  bool contended = false;
   for (;;) {
     uint64_t seen = 0;
-    if (__atomic_compare_exchange_n(word, &seen, me, false, __ATOMIC_SEQ_CST,
-                                    __ATOMIC_SEQ_CST)) {
+    const uint64_t desired = contended ? (me | init::LOCK_WAITERS) : me;
+    if (__atomic_compare_exchange_n(word, &seen, desired, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
       return init::SCHED_OK;
     }
     if ((seen & ~init::LOCK_WAITERS) == me) {
       return init::SCHED_DEADLOCK;
     }
     if (!capability_is_valid(lock_wait)) {
-      return init::SCHED_BAD_REQUEST;  // nowhere to wait: leave the word alone
+      return init::SCHED_BAD_REQUEST;
     }
-    // The flag tells the owner to call `lock_wake` when it releases the lock.
     if ((seen & init::LOCK_WAITERS) == 0) {
       const uint64_t flagged = seen | init::LOCK_WAITERS;
       if (!__atomic_compare_exchange_n(word, &seen, flagged, false,
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-        continue;  // it changed meanwhile: look again
+        continue;
       }
       seen = flagged;
     }
+    contended = true;
     if (waits != nullptr) {
       __atomic_fetch_add(waits, uint64_t{1}, __ATOMIC_RELAXED);
     }
     const int64_t st =
         invoke<int64_t>(invoke_gate, lock_wait, lock_word_cap(word), seen);
-    if (st > 0) {
-      // The scheduler handed the lock to us. The word may still name the
-      // owner that handed it over, whose write of our tid can come after
-      // this, so it is made to name us now whatever it says: until we let go
-      // nobody else can own it, and that late write, which expects the old
-      // owner, then fails. Were it left to the late write, our release could
-      // come first and be refused (the word names someone else), and the
-      // late write would then name us as owner of a lock we had let go.
-      __atomic_store_n(word, me | init::LOCK_WAITERS, __ATOMIC_SEQ_CST);
-      return init::SCHED_OK;
-    }
     if (st == init::SCHED_OWNER_DEAD) {
       uint64_t expected = seen;
       if (__atomic_compare_exchange_n(word, &expected, me | init::LOCK_WAITERS,
@@ -326,15 +317,12 @@ inline int64_t lock(Capability invoke_gate, Capability lock_wait,
       }
       continue;
     }
-    // SCHED_OK: the word changed; look again.
     if (st != init::SCHED_OK) {
       return st;
     }
   }
 }
 
-// Releases the lock at `word`, which the caller holds. If anyone is waiting
-// for it, asks the scheduler which waiter goes next and hands the word to it.
 inline void unlock(Capability invoke_gate, Capability lock_wake,
                    uint64_t* word) {
   const uint64_t me = self_tid();
@@ -343,16 +331,27 @@ inline void unlock(Capability invoke_gate, Capability lock_wake,
                                   __ATOMIC_SEQ_CST)) {
     return;
   }
-  const int64_t next =
-      invoke<int64_t>(invoke_gate, lock_wake, lock_word_cap(word));
-  if (next == 0) {
-    __atomic_store_n(word, 0ULL, __ATOMIC_SEQ_CST);
-  } else if (next > 0) {
-    expected = me | init::LOCK_WAITERS;
-    __atomic_compare_exchange_n(
-        word, &expected, static_cast<uint64_t>(next) | init::LOCK_WAITERS,
-        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  if (expected != (me | init::LOCK_WAITERS)) {
+    return;
   }
+  // Clear before waking so a concurrent waiter cannot miss the release.
+  if (__atomic_compare_exchange_n(word, &expected, 0, false, __ATOMIC_SEQ_CST,
+                                  __ATOMIC_SEQ_CST) &&
+      capability_is_valid(lock_wake)) {
+    invoke<int64_t>(invoke_gate, lock_wake, lock_word_cap(word));
+  }
+}
+
+inline int64_t futex_wait(Capability invoke_gate, Capability gate,
+                          uint64_t* word, uint64_t expected,
+                          uint64_t timeout_us = 0) {
+  return invoke<int64_t>(invoke_gate, gate, lock_word_cap(word), expected,
+                         timeout_us);
+}
+
+inline int64_t futex_wake(Capability invoke_gate, Capability gate,
+                          uint64_t* word, uint64_t max_count = 1) {
+  return invoke<int64_t>(invoke_gate, gate, lock_word_cap(word), max_count);
 }
 
 // How often `revoke_sweep` looks.

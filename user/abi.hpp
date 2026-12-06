@@ -240,7 +240,9 @@ struct alignas(16) HeapInfo {
 //   int64_t  sched.wake(uint64_t tid) -> SCHED_OK or SCHED_INVALID_THREAD
 //   int64_t  sched.thread_kill(Capability thread) -> SCHED_OK, SCHED_PERMISSION or SCHED_INVALID_THREAD
 //   int64_t  sched.lock_wait(uint64_t* word, uint64_t seen) -> SCHED_OK, SCHED_OWNER_DEAD or SCHED_DEADLOCK
-//   int64_t  sched.lock_wake(uint64_t* word) -> SCHED_OK or SCHED_PERMISSION
+//   int64_t  sched.lock_wake(uint64_t* word) -> SCHED_OK
+//   int64_t  sched.futex_wait(uint64_t* word, uint64_t expected, uint64_t timeout_us) -> SCHED_OK, SCHED_TIMED_OUT or SCHED_KILLED
+//   int64_t  sched.futex_wake(uint64_t* word, uint64_t max_count) -> woken count (>= 0)
 //   int64_t  sched.irq_wait(uint64_t timeout_us) -> SCHED_OK, SCHED_TIMED_OUT, SCHED_KILLED or SCHED_BUSY
 //   Capability sched.irq_route(uint64_t source) -> irq_wait for it, or null [`init` only]
 //
@@ -277,12 +279,11 @@ struct alignas(16) HeapInfo {
 // protects: 0 when free, otherwise the owner's tid, with LOCK_WAITERS set once
 // someone waits for it (runtime.hpp, `lock` and `unlock`). A thread that finds
 // it taken sets LOCK_WAITERS and calls `lock_wait` with the value it saw; while
-// it waits, its node's turns run the owner instead. The owner, seeing
-// LOCK_WAITERS as it releases the lock, calls `lock_wake`, which wakes the next
-// waiter and returns its tid (> 0) for the caller to store into the word (or 0
-// if no waiter remains). If the owner ended holding the lock, the next waiter
-// gets it with SCHED_OWNER_DEAD. `word` is an unsealed Load capability to the
-// 8-byte word; the scheduler never writes to it.
+// it waits, its node's turns run the owner instead. On release, the owner
+// clears the word to 0 first and, if LOCK_WAITERS was set, calls `lock_wake`
+// to wake one waiter to retry. If the owner ended holding the lock, the first
+// waiter to CAS the word gets SCHED_OWNER_DEAD. `word` is an unsealed Load
+// capability to the 8-byte word; the scheduler never writes to it.
 
 // The root node: the whole machine, C = T.
 constexpr uint32_t SCHED_ROOT_PERIOD_US = 1'000'000;

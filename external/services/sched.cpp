@@ -235,7 +235,8 @@ constexpr uint32_t T_FREE = 0;
 constexpr uint32_t T_READY = 1;  // running, or able to run
 constexpr uint32_t T_BLOCKED =
     2;  // in `block`; invisible to `pick` until woken
-constexpr uint32_t T_LOCK_WAIT = 3;  // in `lock_wait` (LOCKS in the header)
+constexpr uint32_t T_LOCK_WAIT = 3;   // in `lock_wait` (LOCKS in the header)
+constexpr uint32_t T_FUTEX_WAIT = 4;  // in `futex_wait`
 
 struct QuotaSched;
 
@@ -290,17 +291,46 @@ size_t s_node_count = 0;
 ThreadRec s_threads[MAX_THREADS];
 size_t s_registered = 0;
 
-// An entry point is updating scheduler state on the current thread: the tick
-// handler must not pick (it would see half-updated state). Cleared across
-// `sys_thread_switch`, since the thread that comes back may be anything.
-bool s_busy = false;
+struct SchedSpinLock {
+  uint64_t owner = 0;  // 0 = free, else hart + 1
+
+  void lock() {
+    const uint64_t tag = this_hart() + 1;
+    for (;;) {
+      uint64_t expected = 0;
+      if (__atomic_compare_exchange_n(&owner, &expected, tag, false,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return;
+      }
+      while (__atomic_load_n(&owner, __ATOMIC_RELAXED) != 0) {
+      }
+    }
+  }
+
+  bool try_lock() {
+    uint64_t expected = 0;
+    return __atomic_compare_exchange_n(&owner, &expected, this_hart() + 1,
+                                       false, __ATOMIC_ACQUIRE,
+                                       __ATOMIC_RELAXED);
+  }
+
+  void unlock() { __atomic_store_n(&owner, 0ULL, __ATOMIC_RELEASE); }
+
+  bool held_by_this_hart() const {
+    return __atomic_load_n(&owner, __ATOMIC_RELAXED) == this_hart() + 1;
+  }
+};
+
+SchedSpinLock s_lock;
 
 ThreadRec* s_running = nullptr;  // the thread the scheduler last switched to
 uint64_t s_slice_start_us = 0;
 
-// Bumped by every `wake`, from interrupt context; `idle_until` polls it so an
-// idle CPU notices a thread becoming runnable before the next period reset.
-volatile uint64_t s_wakeups = 0;
+uint64_t s_wakeups = 0;
+
+inline void note_wakeup() {
+  __atomic_fetch_add(&s_wakeups, uint64_t{1}, __ATOMIC_SEQ_CST);
+}
 
 inline uint64_t now_us() {
   uint64_t t;
@@ -308,24 +338,13 @@ inline uint64_t now_us() {
   return t / s_ticks_per_us;
 }
 
-// The tick handler can land between any two instructions of an entry point
-// and decides what it may touch by `s_busy` (PREEMPTION in the header). The
-// barriers keep the compiler from moving the stores the flag guards to the
-// other side of it. Single hart: a compiler barrier is all that is needed.
 inline void compiler_barrier() { __asm__ volatile("" ::: "memory"); }
-inline void busy_begin() {
-  s_busy = true;
-  compiler_barrier();
-}
-inline void busy_end() {
-  compiler_barrier();
-  s_busy = false;
-}
+inline void busy_begin() { s_lock.lock(); }
+inline void busy_end() { s_lock.unlock(); }
 
-// Holds `s_busy` for a scope that never switches threads.
 struct BusyScope {
-  BusyScope() { busy_begin(); }
-  ~BusyScope() { busy_end(); }
+  BusyScope() { s_lock.lock(); }
+  ~BusyScope() { s_lock.unlock(); }
 };
 
 inline uint32_t sat_sub(uint32_t a, uint64_t b) {
@@ -587,6 +606,10 @@ void expire(uint64_t now) {
     if (__atomic_compare_exchange_n(&t.state, &expected, T_READY, false,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
       t.timed_out = true;
+    } else if (t.state == T_FUTEX_WAIT) {
+      t.lock_word = 0;
+      t.state = T_READY;
+      t.timed_out = true;
     }
     t.wake_at_us = 0;
   }
@@ -629,7 +652,8 @@ uint64_t next_event(uint64_t now) {
   uint64_t at = ~0ULL;
   for (ThreadRec& t : s_threads) {
     uint64_t when = ~0ULL;
-    if (t.state == T_BLOCKED && t.wake_at_us != 0) {
+    if ((t.state == T_BLOCKED || t.state == T_FUTEX_WAIT) &&
+        t.wake_at_us != 0) {
       when = t.wake_at_us;
     } else if (t.state != T_FREE && t.node != nullptr &&
                runs_for(&t) != nullptr) {
@@ -643,10 +667,15 @@ uint64_t next_event(uint64_t now) {
 // Forgets `t`, which has ended. Threads waiting for a lock it held try again;
 // the first gets the lock, with SCHED_OWNER_DEAD (LOCKS).
 void reap(ThreadRec* t) {
+  bool woke = false;
   for (ThreadRec& w : s_threads) {
     if (w.state == T_LOCK_WAIT && w.lock_owner == t->tid) {
       w.state = T_READY;
+      woke = true;
     }
+  }
+  if (woke) {
+    note_wakeup();
   }
   if (s_running == t) {
     s_running = nullptr;
@@ -708,33 +737,33 @@ bool switch_to(ThreadRec* t, uint64_t now) {
 // gets in. The idle time is billed to nobody. `wfi` would do here instead of
 // a spin -- everything runs in M-mode -- but a spin keeps the time base
 // simple.
-uint64_t idle_until(uint64_t at) {
-  const uint64_t seen = s_wakeups;
-  while (now_us() < at && s_wakeups == seen) {
+uint64_t idle_until(uint64_t at, uint64_t seen) {
+  ThreadRec* const prev = s_running;
+  s_running = nullptr;  // don't charge idle time or preempt this spin
+  busy_end();
+  while (now_us() < at &&
+         __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST) == seen) {
   }
+  busy_begin();
+  s_running = prev;
   const uint64_t now = now_us();
   s_slice_start_us = now;
   return now;
 }
 
-// Runs whatever `pick` chooses until it chooses `cur`, the calling thread,
-// again. Called holding `s_busy`, with `cur`'s slice charged and its state
-// set: READY to stay in the running, BLOCKED or LOCK_WAIT to sleep. Returns
-// with `s_busy` clear and `cur` running. When nothing can run it idles (IDLE
-// in the header).
 void reschedule(ThreadRec* cur, uint64_t now) {
   for (;;) {
+    const uint64_t seen = __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST);
     ThreadRec* next = pick(now);
     if (next == cur) {
       busy_end();
       return;
     }
     if (next == nullptr) {
-      now = idle_until(next_event(now));
+      now = idle_until(next_event(now), seen);
     } else if (switch_to(next, now)) {
       return;
     }
-    // Otherwise `next` had ended and is reaped: pick again.
   }
 }
 
@@ -778,21 +807,24 @@ bool goes_first(const ThreadRec* a, const ThreadRec* b) {
   return a->lock_since_us < b->lock_since_us;
 }
 
-// Makes `to` the owner of the lock at `addr` in the waiter records: points
-// remaining waiters at `to` and marks `to` as holding the lock in flight.
-// The lock word itself is updated by the caller's compartment (runtime.hpp).
-void set_owner(uint64_t addr, ThreadRec* to) {
+void repoint_waiters(uint64_t addr, const ThreadRec* skip, uint64_t owner_tid) {
   for (ThreadRec& w : s_threads) {
-    if (&w != to && w.state == T_LOCK_WAIT && w.lock_word == addr) {
-      w.lock_owner = to->tid;
+    if (&w != skip && w.state == T_LOCK_WAIT && w.lock_word == addr) {
+      w.lock_owner = owner_tid;
     }
   }
-  to->lock_owner = to->tid;
 }
 
 }  // namespace
 
-SIGNETOS_DEFAULT_FAULT_HANDLER("sched")
+SIGNETOS_FAULT_HANDLER compartment_error_handler(fault::ErrorState* state) {
+  if (s_lock.held_by_this_hart()) {
+    s_lock.unlock();
+  }
+  const Capability* t = rw_table();
+  return report_fault_and_unwind("sched", *state, t[SLOT_SYS_COMP_INVOKE],
+                                 t[SLOT_UART_SENTRY]);
+}
 
 // --- Entry points --------------------------------------------------------------
 
@@ -1017,7 +1049,7 @@ extern "C" int64_t sched_wake_entry(uint64_t tid) {
     // `block` returns instead of sleeping through it.
     __atomic_store_n(&t->wake_pending, 1u, __ATOMIC_SEQ_CST);
   }
-  s_wakeups = s_wakeups + 1;  // ends any `idle_until` in progress
+  note_wakeup();
   return init::SCHED_OK;
 }
 
@@ -1053,15 +1085,16 @@ extern "C" int64_t sched_thread_kill_entry(Capability thread) {
   // `killed` and the thread going to sleep (it may be preempted there), and
   // only `wake_pending` makes that sleep return at once.
   __atomic_store_n(&t->killed, true, __ATOMIC_SEQ_CST);
-  sched_wake_entry(tid);
+  if (t->state == T_FUTEX_WAIT) {
+    t->lock_word = 0;
+    t->state = T_READY;
+    note_wakeup();
+  } else {
+    sched_wake_entry(tid);
+  }
   return init::SCHED_OK;
 }
 
-// Called by a thread that found the lock at `word` taken, with the value it
-// saw there, LOCK_WAITERS set. Sleeps until the lock is handed to it (LOCKS
-// in the header), returning its own tid (> 0) once granted, SCHED_OWNER_DEAD
-// if the owner ended holding it, or SCHED_OK (0) if the word changed before
-// the sleep so the caller looks again.
 extern "C" int64_t sched_lock_wait_entry(Capability word_cap, uint64_t seen) {
   ThreadRec* cur = caller();
   if (cur == nullptr) {
@@ -1071,24 +1104,14 @@ extern "C" int64_t sched_lock_wait_entry(Capability word_cap, uint64_t seen) {
   if (word == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
+  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
   const uint64_t addr = capability_get_address(word_cap);
   busy_begin();
   int64_t status = init::SCHED_OK;
-  ThreadRec* owner = nullptr;
-  if ((seen & init::LOCK_WAITERS) == 0 ||
-      __atomic_load_n(word, __ATOMIC_SEQ_CST) != seen) {
-    // It changed meanwhile: the caller looks again.
-  } else {
-    owner = find_registered(seen & ~init::LOCK_WAITERS);
-    for (ThreadRec& w : s_threads) {
-      if (w.state == T_READY && w.lock_word == addr && w.lock_owner == w.tid) {
-        owner = &w;  // handoff in flight to `w`
-        break;
-      }
-    }
+  if ((seen & init::LOCK_WAITERS) != 0 &&
+      __atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) {
+    ThreadRec* owner = find_registered(seen & ~init::LOCK_WAITERS);
     if (owner == nullptr) {
-      set_owner(addr, cur);  // it ended holding the lock
-      cur->lock_owner = 0;
       status = init::SCHED_OWNER_DEAD;
     } else if (waits_on(owner, cur)) {
       status = init::SCHED_DEADLOCK;
@@ -1099,34 +1122,26 @@ extern "C" int64_t sched_lock_wait_entry(Capability word_cap, uint64_t seen) {
       cur->lock_owner = owner->tid;
       cur->lock_since_us = now;
       cur->state = T_LOCK_WAIT;
-      reschedule(cur, now);  // until the lock is handed to us
-      const bool granted = (cur->lock_owner == cur->tid);
+      reschedule(cur, now);
       cur->lock_word = 0;
       cur->lock_owner = 0;
-      return granted ? static_cast<int64_t>(cur->tid) : init::SCHED_OK;
+      return init::SCHED_OK;
     }
   }
   busy_end();
   return status;
 }
 
-// Called by the owner of the lock at `word` as it releases it, having seen
-// LOCK_WAITERS: wakes the waiter that goes first and returns its tid (> 0) for
-// the caller to write into `word`, or 0 (SCHED_OK) if nobody is waiting.
 extern "C" int64_t sched_lock_wake_entry(Capability word_cap) {
-  ThreadRec* cur = caller();
-  if (cur == nullptr) {
+  if (caller() == nullptr) {
     return init::SCHED_INVALID_THREAD;
   }
   const uint64_t* word = open_lock_word(word_cap);
   if (word == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
+  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
   BusyScope busy;
-  if ((__atomic_load_n(word, __ATOMIC_SEQ_CST) & ~init::LOCK_WAITERS) !=
-      cur->tid) {
-    return init::SCHED_PERMISSION;  // not the owner
-  }
   const uint64_t addr = capability_get_address(word_cap);
   ThreadRec* next = nullptr;
   for (ThreadRec& w : s_threads) {
@@ -1138,9 +1153,91 @@ extern "C" int64_t sched_lock_wake_entry(Capability word_cap) {
   if (next == nullptr) {
     return init::SCHED_OK;
   }
-  set_owner(addr, next);
+  const uint64_t barger =
+      __atomic_load_n(word, __ATOMIC_SEQ_CST) & ~init::LOCK_WAITERS;
+  repoint_waiters(addr, next, barger != 0 ? barger : next->tid);
+  next->lock_word = 0;
+  next->lock_owner = 0;
   next->state = T_READY;
-  return static_cast<int64_t>(next->tid);
+  note_wakeup();
+  return init::SCHED_OK;
+}
+
+extern "C" int64_t sched_futex_wait_entry(Capability word_cap,
+                                          uint64_t expected,
+                                          uint64_t timeout_us) {
+  ThreadRec* cur = caller();
+  if (cur == nullptr) {
+    return init::SCHED_INVALID_THREAD;
+  }
+  const uint64_t* word = open_lock_word(word_cap);
+  if (word == nullptr) {
+    return init::SCHED_BAD_REQUEST;
+  }
+  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
+  const uint64_t addr = capability_get_address(word_cap);
+  busy_begin();
+  if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+    busy_end();
+    return init::SCHED_KILLED;
+  }
+  if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+    busy_end();
+    return init::SCHED_OK;
+  }
+  const uint64_t now = now_us();
+  charge_running(now);
+  cur->timed_out = false;
+  cur->wake_at_us = 0;
+  if (timeout_us != 0) {
+    const uint64_t at = now + timeout_us;
+    cur->wake_at_us = at < now ? ~0ULL : at;
+  }
+  cur->lock_word = addr;
+  cur->lock_since_us = now;
+  cur->state = T_FUTEX_WAIT;
+  reschedule(cur, now);
+  cur->wake_at_us = 0;
+  cur->lock_word = 0;
+  if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+    return init::SCHED_KILLED;
+  }
+  return cur->timed_out ? init::SCHED_TIMED_OUT : init::SCHED_OK;
+}
+
+extern "C" int64_t sched_futex_wake_entry(Capability word_cap,
+                                          uint64_t max_count) {
+  if (caller() == nullptr) {
+    return init::SCHED_INVALID_THREAD;
+  }
+  if (open_lock_word(word_cap) == nullptr) {
+    return init::SCHED_BAD_REQUEST;
+  }
+  if (max_count == 0) {
+    return 0;
+  }
+  BusyScope busy;
+  const uint64_t addr = capability_get_address(word_cap);
+  int64_t woken = 0;
+  while (static_cast<uint64_t>(woken) < max_count) {
+    ThreadRec* next = nullptr;
+    for (ThreadRec& w : s_threads) {
+      if (w.state == T_FUTEX_WAIT && w.lock_word == addr &&
+          (next == nullptr || goes_first(&w, next))) {
+        next = &w;
+      }
+    }
+    if (next == nullptr) {
+      break;
+    }
+    next->lock_word = 0;
+    next->state = T_READY;
+    woken += 1;
+  }
+  if (woken > 0) {
+    note_wakeup();
+  }
+  return woken;
 }
 
 // --- Device interrupts (DEVICE INTERRUPTS in the header) -----------------------
@@ -1301,13 +1398,15 @@ Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
     claim_and_wake();
     return nullptr;
   }
-  // Nothing to do while scheduler state is mid-update on the parked thread,
-  // or if that thread is not `s_running`.
-  ThreadRec* cur = s_running;
-  if (s_busy || cur == nullptr || cur->tid != tid) {
+  // Never spin in interrupt context: the interrupted hart may hold `s_lock`.
+  if (!s_lock.try_lock()) {
     return nullptr;
   }
-  busy_begin();
+  ThreadRec* cur = s_running;
+  if (cur == nullptr || cur->tid != tid) {
+    busy_end();
+    return nullptr;
+  }
   const uint64_t now = now_us();
   charge_running(now);
 #if defined(SIGNETOS_PAGING)
@@ -1386,13 +1485,13 @@ extern "C" uint64_t sched_run_entry(Capability arg) {
     if (!any_on_node()) {
       break;
     }
+    const uint64_t seen = __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST);
     ThreadRec* t = pick(now);
     if (t == nullptr) {
-      // Every thread that could run is on a node out of budget, or
-      // everything is asleep: idle until a period reset, a timeout or a wake.
-      idle_until(next_event(now));
-    } else {
-      switch_to(t, now);  // back once a thread exits, or at once if `t` had
+      idle_until(next_event(now), seen);
+      busy_end();
+    } else if (!switch_to(t, now)) {
+      busy_end();
     }
   }
   busy_end();
@@ -1468,6 +1567,10 @@ extern "C" int64_t compartment_main(Capability arg) {
           reinterpret_cast<const void*>(&sched_lock_wait_entry));
   publish("sched.lock_wake",
           reinterpret_cast<const void*>(&sched_lock_wake_entry));
+  publish("sched.futex_wait",
+          reinterpret_cast<const void*>(&sched_futex_wait_entry));
+  publish("sched.futex_wake",
+          reinterpret_cast<const void*>(&sched_futex_wake_entry));
 
   iface->root_quota = seal_node(root);
   iface->run = entry(reinterpret_cast<const void*>(&sched_run_entry));
