@@ -700,8 +700,14 @@ int64_t open_handle(Capability cap, uint32_t expected_kind, uint32_t needed,
   return init::NET_OK;
 }
 
-// Must be called with s_lock held.
+void tcp_send_fin_async(Socket* s);
+
+// Must be called with s_lock held and s->refcount == 0 (exclusive ownership).
 void destroy_socket_now(Socket* s) {
+  if (s->proto == init::NET_PROTO_TCP &&
+      (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT)) {
+    tcp_send_fin_async(s);
+  }
   QuotaNode* payer = s->payer;
   Capability page = s->page;
   Capability funding = s->funding;
@@ -773,8 +779,6 @@ void release_handle_ref(Handle* h) {
   }
 }
 
-void tcp_send_fin_async(Socket* s);
-
 // Must be called with s_lock held.
 void close_one_handle(Handle* h) {
   __atomic_store_n(&h->is_open, uint32_t{0}, __ATOMIC_RELEASE);
@@ -788,10 +792,6 @@ void close_one_handle(Handle* h) {
     if (h->embedded != 0) {
       __atomic_store_n(&s->closed, uint32_t{1}, __ATOMIC_RELEASE);
       unlink_socket(s);
-      if (s->proto == init::NET_PROTO_TCP &&
-          (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT)) {
-        tcp_send_fin_async(s);
-      }
       if (s->refcount > 0) s->refcount -= 1;
       if (s->refcount == 0) destroy_socket_now(s);
     } else if (h->refs == 0) {
@@ -1602,16 +1602,17 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
     s->refcount += 1;
   }
 
+  struct SockRefGuard {
+    Socket* sock;
+    ~SockRefGuard() { release_socket_ref(sock); }
+  } ref_guard{s};
+
   {
     SockLockScope sl(&s->lock);
-    if (!sl.taken || s->closed != 0) {
-      release_socket_ref(s);
-      return;
-    }
+    if (!sl.taken || s->closed != 0) return;
     if (s->state == TCP_LISTEN) {
       handle_tcp_listener(s, reach, src_ip, src_mac, src_port, seq, ack, flags,
                           peer_win, payload, plen);
-      release_socket_ref(s);
       return;
     }
 
@@ -1621,7 +1622,6 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
       s->syn_unacked = 0;
       wake(s->tx_waiter_tid);
       wake(s->rx_waiter_tid);
-      release_socket_ref(s);
       return;
     }
 
@@ -1639,14 +1639,10 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
         tcp_emit_ctrl(s, TCP_ACK, s->snd_nxt);
         wake(s->tx_waiter_tid);
       }
-      release_socket_ref(s);
       return;
     }
 
-    if (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) {
-      release_socket_ref(s);
-      return;
-    }
+    if (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) return;
 
     if ((flags & TCP_ACK) != 0) {
       s->snd_wnd = peer_win;
@@ -1690,28 +1686,22 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
       }
     }
 
-    if (plen == 0 && (flags & TCP_FIN) == 0) {
-      release_socket_ref(s);
-      return;
-    }
+    if (plen == 0 && (flags & TCP_FIN) == 0) return;
 
     const uint32_t rx_free = init::NET_TCP_RX_RING - s->rx_count;
     if (seq == s->rcv_nxt) {
       if (plen > rx_free) {
         __atomic_fetch_add(&s_drop_full, uint64_t{1}, __ATOMIC_RELAXED);
         tcp_emit_ctrl(s, TCP_ACK, s->snd_nxt);
-        release_socket_ref(s);
         return;
       }
       if (plen > 0) {
         if ((rights & init::NET_RIGHT_RECV) == 0) {
           __atomic_fetch_add(&s_drop_reach, uint64_t{1}, __ATOMIC_RELAXED);
-          release_socket_ref(s);
           return;
         }
         if (!try_charge_rx(s->payer, plen + init::NET_TCP_OVERHEAD)) {
           __atomic_fetch_add(&s_drop_quota, uint64_t{1}, __ATOMIC_RELAXED);
-          release_socket_ref(s);
           return;
         }
         write_to_rx_ring(s, 0, payload, plen);
@@ -1747,7 +1737,6 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
       tcp_emit_ctrl(s, TCP_ACK, s->snd_nxt);
     }
   }
-  release_socket_ref(s);
 }
 
 void handle_frame(const uint8_t* f, size_t n, uint32_t pkt_flags) {
@@ -2126,12 +2115,14 @@ extern "C" int64_t net_sendto_entry(Capability sock_cap, Capability buf,
     release_socket_ref(s);
     return init::NET_REACH;
   }
+  bool over_quota = false;
   {
     QuotaLockScope ql(s->payer);
-    if (len + init::NET_UDP_OVERHEAD > avail_tx_locked(s->payer)) {
-      release_socket_ref(s);
-      return init::NET_QUOTA;
-    }
+    over_quota = !ql.taken || len + init::NET_UDP_OVERHEAD > avail_tx_locked(s->payer);
+  }
+  if (over_quota) {
+    release_socket_ref(s);
+    return init::NET_QUOTA;
   }
   st = udp_send_payload(s, payload, static_cast<size_t>(len), dst_ip, dst_port);
   release_socket_ref(s);
