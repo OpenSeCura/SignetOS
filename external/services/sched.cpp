@@ -351,24 +351,13 @@ inline uint32_t sat_sub(uint32_t a, uint64_t b) {
   return (b >= a) ? 0 : static_cast<uint32_t>(a - b);
 }
 
-// Bytes addressable from `cap`'s current address to the end of its bounds.
-uint64_t room(Capability cap) {
-  const uint64_t base = capability_get_base(cap);
-  const uint64_t end = base + capability_get_length(cap);
-  const uint64_t addr = capability_get_address(cap);
-  return (addr < base || addr > end) ? 0 : end - addr;
+// A request must be writable (we report status through it), aligned, and whole.
+template <typename T>
+T* open_request(Capability arg, uint64_t extra_perms = 0) {
+  return open_struct<T>(arg, perms::Load | perms::Store | extra_perms);
 }
 
-// A request must be writable (we report status through it) and whole.
-template <typename T>
-T* open_request(Capability arg) {
-  if (!capability_is_valid(arg) || sealing::is_sealed(arg) ||
-      !capability_has_perms(arg, perms::Load | perms::Store) ||
-      room(arg) < sizeof(T)) {
-    return nullptr;
-  }
-  return reinterpret_cast<T*>(arg);
-}
+bool s_online = false;
 
 // The kernel's id for the thread behind `thread`; 0 once it has ended.
 uint64_t thread_tid(Capability thread) {
@@ -829,52 +818,66 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(fault::ErrorState* state) {
 // --- Entry points --------------------------------------------------------------
 
 extern "C" int64_t sched_quota_derive_entry(Capability arg) {
-  auto* req = open_request<init::SchedDeriveRequest>(arg);
+  auto* req = open_request<init::SchedDeriveRequest>(
+      arg, perms::LoadCapability | perms::StoreCapability);
   if (req == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
-  BusyScope busy;
+  // Snapshot inputs and clear output BEFORE entering `BusyScope`, so a fault
+  // or PAGE_WAIT on pageable caller memory never wedges `s_busy = true`.
+  const Capability parent_cap = req->parent;
+  const Capability funding_cap = req->node_funding;
+  const uint32_t budget_us = req->budget_us;
+  const uint32_t period_us = req->period_us;
+  const uint64_t term_us = req->term_us;
   req->out_quota = nullptr;
-  auto done = [&](int64_t status) {
-    req->status = status;
-    return status;
-  };
-  QuotaSched* parent = open_quota(req->parent);
-  if (parent == nullptr) {
-    return done(init::SCHED_INVALID_QUOTA);
-  }
-  if (req->budget_us == 0 || req->period_us == 0 ||
-      req->budget_us > req->period_us ||
-      !sealing::is_sealed_as(OType::QuotaVm, req->node_funding)) {
-    return done(init::SCHED_BAD_REQUEST);
-  }
-  // Guaranteed for no longer than the parent.
-  const uint64_t until = guaranteed_until(now_us(), req->term_us);
-  if (until > parent->guaranteed_until_us) {
-    return done(init::SCHED_PERMISSION);
-  }
-  // Temporal conservation: C_c / T_c <= (C_p - D_p) / T_p.
-  if (static_cast<uint64_t>(req->budget_us) * parent->period_us >
-      static_cast<uint64_t>(own_budget(parent)) * req->period_us) {
-    return done(init::SCHED_BANDWIDTH);
-  }
-  QuotaSched* n = alloc_node(req->node_funding, parent, req->budget_us,
-                             req->period_us, until);
-  Capability handle = n != nullptr ? seal_node(n) : nullptr;
-  if (!capability_is_valid(handle)) {
-    if (n != nullptr) {
-      free_node(n);
+
+  int64_t status = init::SCHED_OK;
+  Capability handle = nullptr;
+  {
+    BusyScope busy;
+    QuotaSched* parent =
+        is_global_sealed(OType::QuotaSched, parent_cap)
+            ? open_quota(parent_cap)
+            : nullptr;
+    if (parent == nullptr) {
+      status = init::SCHED_INVALID_QUOTA;
+    } else if (budget_us == 0 || period_us == 0 || budget_us > period_us ||
+               !is_global_sealed(OType::QuotaVm, funding_cap, perms::Load)) {
+      status = init::SCHED_BAD_REQUEST;
+    } else {
+      // Guaranteed for no longer than the parent.
+      const uint64_t until = guaranteed_until(now_us(), term_us);
+      if (until > parent->guaranteed_until_us) {
+        status = init::SCHED_PERMISSION;
+      } else if (static_cast<uint64_t>(budget_us) * parent->period_us >
+                 static_cast<uint64_t>(own_budget(parent)) * period_us) {
+        // Temporal conservation: C_c / T_c <= (C_p - D_p) / T_p.
+        status = init::SCHED_BANDWIDTH;
+      } else {
+        QuotaSched* n =
+            alloc_node(funding_cap, parent, budget_us, period_us, until);
+        handle = n != nullptr ? seal_node(n) : nullptr;
+        if (!capability_is_valid(handle)) {
+          if (n != nullptr) {
+            free_node(n);
+          }
+          handle = nullptr;
+          status = init::SCHED_NO_MEMORY;
+        } else {
+          parent->delegated_budget_us += static_cast<uint32_t>(
+              normalised_share(budget_us, period_us, parent->period_us));
+          // The parent's own threads just lost bandwidth; cap what is left.
+          if (parent->remaining_us > own_budget(parent)) {
+            parent->remaining_us = own_budget(parent);
+          }
+        }
+      }
     }
-    return done(init::SCHED_NO_MEMORY);
-  }
-  parent->delegated_budget_us += static_cast<uint32_t>(
-      normalised_share(req->budget_us, req->period_us, parent->period_us));
-  // The parent's own threads just lost bandwidth; cap what is left.
-  if (parent->remaining_us > own_budget(parent)) {
-    parent->remaining_us = own_budget(parent);
   }
   req->out_quota = handle;
-  return done(init::SCHED_OK);
+  req->status = status;
+  return status;
 }
 
 extern "C" int64_t sched_yield_entry();
@@ -910,42 +913,47 @@ extern "C" int64_t sched_quota_query_entry(Capability quota, Capability arg) {
   if (req == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
-  BusyScope busy;
-  QuotaSched* n = open_quota(quota);
-  if (n == nullptr) {
-    req->status = init::SCHED_INVALID_QUOTA;
-    return req->status;
-  }
-  uint32_t threads = 0;
-  for (const ThreadRec& t : s_threads) {
-    if (t.state != T_FREE && within(t.node, n)) {
-      threads += 1;
+  init::SchedQueryRequest out{};
+  {
+    BusyScope busy;
+    QuotaSched* n =
+      is_global_sealed(OType::QuotaSched, quota) ? open_quota(quota) : nullptr;
+    if (n == nullptr) {
+      out.status = init::SCHED_INVALID_QUOTA;
+    } else {
+      uint32_t threads = 0;
+      for (const ThreadRec& t : s_threads) {
+        if (t.state != T_FREE && within(t.node, n)) {
+          threads += 1;
+        }
+      }
+      uint32_t children = 0;
+      for (size_t i = 0; i < s_node_count; ++i) {
+        if (s_nodes[i]->parent == n) {
+          children += 1;
+        }
+      }
+      out.guaranteed_until_us = n->guaranteed_until_us;
+      out.budget_us = n->budget_us;
+      out.period_us = n->period_us;
+      out.threads = threads;
+      out.children = children;
+      out.status = init::SCHED_OK;
     }
   }
-  uint32_t children = 0;
-  for (size_t i = 0; i < s_node_count; ++i) {
-    if (s_nodes[i]->parent == n) {
-      children += 1;
-    }
-  }
-  req->guaranteed_until_us = n->guaranteed_until_us;
-  req->budget_us = n->budget_us;
-  req->period_us = n->period_us;
-  req->threads = threads;
-  req->children = children;
-  req->status = init::SCHED_OK;
-  return req->status;
+  *req = out;
+  return out.status;
 }
 
 extern "C" int64_t sched_thread_register_entry(Capability thread,
                                                Capability quota) {
   BusyScope busy;
-  QuotaSched* n = open_quota(quota);
+  QuotaSched* n =
+      is_global_sealed(OType::QuotaSched, quota) ? open_quota(quota) : nullptr;
   if (n == nullptr) {
     return init::SCHED_INVALID_QUOTA;
   }
-  if (!sealing::is_sealed_as(OType::Thread, thread) ||
-      (capability_get_perms(thread) & perms::Load) == 0) {
+  if (!is_global_sealed(OType::Thread, thread, perms::Load)) {
     return init::SCHED_INVALID_THREAD;
   }
   // The thread's name is the kernel's id for it, fetched through the handle
@@ -1410,8 +1418,9 @@ Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
   const uint64_t now = now_us();
   charge_running(now);
 #if defined(SIGNETOS_PAGING)
-  const bool page_wait = cause == irq::PAGE_WAIT &&
-                         !__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST);
+  // Always honor PAGE_WAIT (even for a killed thread unwinding an active call)
+  // so it wakes the pager instead of spinning on the same page fault forever.
+  const bool page_wait = (cause == irq::PAGE_WAIT);
 #else
   const bool page_wait = false;  // no thread ever waits for a page
 #endif
@@ -1501,6 +1510,9 @@ extern "C" uint64_t sched_run_entry(Capability arg) {
 }
 
 extern "C" int64_t compartment_main(Capability arg) {
+  if (__atomic_exchange_n(&s_online, true, __ATOMIC_ACQ_REL)) {
+    return -1;
+  }
   Capability* rw = rw_table();
 
   s_self_comp = rw[compartment::SLOT_SELF];
@@ -1518,13 +1530,16 @@ extern "C" int64_t compartment_main(Capability arg) {
   s_uart = rw[SLOT_UART_SENTRY];
 
   if (!sealing::is_sealed_as(OType::Compartment, s_self_comp) ||
-      !sealing::is_sealed_as(OType::QuotaVm, vm_quota) ||
-      !capability_has_perms(s_seal_auth, perms::Seal | perms::Unseal) ||
+      !is_global_sealed(OType::QuotaVm, vm_quota, perms::Load) ||
+      !authority_ok(s_seal_auth, OType::QuotaSched) ||
       !sealing::is_sealed_as(OType::EntryPoint, naming_publish)) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     return -1;
   }
-  auto* iface = open_request<init::SchedInterface>(arg);
+  auto* iface = open_request<init::SchedInterface>(
+      arg, perms::LoadCapability | perms::StoreCapability);
   if (iface == nullptr) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     return -1;
   }
   if (iface->timebase_hz >= 1'000'000) {
@@ -1606,6 +1621,7 @@ extern "C" int64_t compartment_main(Capability arg) {
         entry(reinterpret_cast<const void*>(&sched_irq_route_entry));
   }
 
+  rw[SLOT_NAMING_PUBLISH] = nullptr;
   print(s_gate_invoke, s_uart,
         "[sched]    Scheduler online: root quota minted, sched.* published\n");
   return 0;
