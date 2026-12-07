@@ -305,8 +305,11 @@ struct Target {
   uint64_t rights;   // the handle's permissions
 };
 
-// Opens a quota handle: HEAP_INVALID unless sealed here, for a live heap.
+// Opens a quota handle: HEAP_INVALID unless sealed here, global, for a live heap.
 int64_t open_quota(Capability handle, Target* target) {
+  if (!is_global_sealed(OType::QuotaHeap, handle)) {
+    return init::HEAP_INVALID;
+  }
   const Capability node = sealing::unseal_with(s_auth_quota, handle);
   if (!capability_is_valid(node) ||
       capability_get_length(node) != sizeof(Node) ||
@@ -443,7 +446,7 @@ void heap::released(Capability arena, uint32_t owner, size_t bytes) {
 // root quota handle, with both rights. If the quota cannot pay, asks for a
 // sweep (one may refund it) and returns HEAP_NO_MEMORY.
 extern "C" Capability heap_create_entry(Capability vm_quota, size_t bytes) {
-  if (!sealing::is_sealed_as(OType::QuotaVm, vm_quota)) {
+  if (!is_global_sealed(OType::QuotaVm, vm_quota, perms::Load)) {
     return init::status_cap(init::HEAP_INVALID);
   }
   if (bytes == 0 || bytes > init::HEAP_MAX_BYTES) {
@@ -809,16 +812,6 @@ SIGNETOS_DEFAULT_FAULT_HANDLER("heap")
 
 namespace {
 
-// True if `authority` is the sealing authority over `type` and nothing
-// else: tagged, unsealed, with Seal and Unseal, naming exactly that type.
-bool authority_ok(Capability authority, OType type) {
-  return capability_is_valid(authority) && !sealing::is_sealed(authority) &&
-         capability_has_perms(authority, perms::Seal | perms::Unseal) &&
-         capability_get_base(authority) == static_cast<uint64_t>(type) &&
-         capability_get_address(authority) == static_cast<uint64_t>(type) &&
-         capability_get_length(authority) == 1;
-}
-
 // Mints an entry point over `fn`, publishes it as `name` and records it in
 // the table at `slot`. False if either fails.
 bool publish(Capability* rw, const char* name, const void* fn, size_t slot) {
@@ -848,12 +841,13 @@ extern "C" int64_t compartment_main(Capability arg) {
   const Capability gate_invoke = rw[SLOT_SYS_COMP_INVOKE];
   const Capability uart_sentry = rw[SLOT_UART_SENTRY];
 
-  if (s_online) {
+  if (__atomic_exchange_n(&s_online, true, __ATOMIC_ACQ_REL)) {
     return -1;  // set up once, by `init`
   }
   if (!sealing::is_sealed_as(OType::Compartment, self_comp) ||
       !sealing::is_sealed_as(OType::EntryPoint, gate_alloc) ||
       !sealing::is_entry(gate_invoke)) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     return -1;
   }
 
@@ -869,12 +863,12 @@ extern "C" int64_t compartment_main(Capability arg) {
   locks.lock_wait = rw[SLOT_SCHED_LOCK_WAIT];
   locks.lock_wake = rw[SLOT_SCHED_LOCK_WAKE];
   if (!heap::setup(gates, &locks)) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     print(gate_invoke, uart_sentry,
           "[heap]     WARNING: could not set up the revocation or lock "
           "gates\n");
     return -1;
   }
-  s_online = true;
 
   // Clients' heaps: the authorities, the gates the entries use, the entries.
   s_auth_quota = rw[SLOT_SEAL_QUOTA];
@@ -919,6 +913,8 @@ extern "C" int64_t compartment_main(Capability arg) {
           "missing, or an entry point could not be minted or published\n");
     return -1;
   }
+  rw[SLOT_SYS_SENTRY] = nullptr;
+  rw[SLOT_NAMING_PUBLISH] = nullptr;
   LineBuffer published;
   published.str("[heap]     Heap service online: heap.* published, up to ");
   published.dec(init::HEAP_MAX_HEAPS);
