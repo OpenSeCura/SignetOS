@@ -552,6 +552,90 @@ inline uint64_t report_fault_and_unwind(const char* who,
   return fault::UNWIND;
 }
 
+// --- Shared capability validation & hygiene helpers --------------------------
+
+// Bytes remaining from `c`'s cursor to its top bound, or 0 if `c` is invalid,
+// sealed, or out of bounds. Overflow-safe (never computes `base + length`).
+inline uint64_t cap_room(Capability c) {
+  if (!capability_is_valid(c) || sealing::is_sealed(c)) {
+    return 0;
+  }
+  const uint64_t base = capability_get_base(c);
+  const uint64_t len = capability_get_length(c);
+  const uint64_t addr = capability_get_address(c);
+  if (addr < base || addr - base > len) {
+    return 0;
+  }
+  return len - (addr - base);
+}
+
+// True if `c` is a valid unsealed capability carrying `req_perms`, aligned to
+// `align` (power of two), with at least `min_bytes` available from its cursor.
+inline bool cap_buffer_ok(Capability c, uint64_t req_perms, size_t min_bytes,
+                          size_t align = 1) {
+  if (!capability_is_valid(c) || sealing::is_sealed(c) ||
+      !capability_has_perms(c, req_perms)) {
+    return false;
+  }
+  if (align > 1 && (capability_get_address(c) & (align - 1)) != 0) {
+    return false;
+  }
+  return cap_room(c) >= min_bytes;
+}
+
+// Opens a typed user-supplied struct pointer after checking tag, unsealed,
+// `req_perms`, `alignof(T)`, and `sizeof(T)` room from cursor.
+template <class T>
+inline T* open_struct(Capability c, uint64_t req_perms) {
+  return cap_buffer_ok(c, req_perms, sizeof(T), alignof(T))
+             ? reinterpret_cast<T*>(c)
+             : nullptr;
+}
+
+// Tightens `c`'s bounds to `[addr, addr + len)` and returns nullptr if CHERI
+// representability rounding widened the result.
+inline Capability set_bounds_exact(Capability c, size_t len) {
+  if (!capability_is_valid(c) || sealing::is_sealed(c)) {
+    return nullptr;
+  }
+  const uint64_t addr = capability_get_address(c);
+  Capability b = capability_set_bounds(c, len);
+  if (!capability_is_valid(b) || capability_get_base(b) != addr ||
+      capability_get_length(b) != len) {
+    return nullptr;
+  }
+  return b;
+}
+
+// True if `cap` is a valid GLOBAL (non-local) sealed handle of type `type`
+// carrying `req_perms`. Required whenever a service stores a handle in global
+// or heap memory (which lacks `StoreLocal` and silently untags local caps) or
+// derives a fresh global handle from it.
+inline bool is_global_sealed(OType type, Capability cap,
+                             uint64_t req_perms = 0) {
+  return sealing::is_sealed_as(type, cap) &&
+         capability_has_perms(cap, perms::Global | req_perms);
+}
+
+// True if `auth` is a valid single-type Zyseal authority for `type` carrying
+// both `Seal` and `Unseal` and no memory permissions.
+inline bool authority_ok(Capability auth, OType type) {
+  const uint64_t t = static_cast<uint64_t>(type);
+  return capability_is_valid(auth) && !sealing::is_sealed(auth) &&
+         capability_has_perms(auth, perms::Seal | perms::Unseal) &&
+         capability_get_base(auth) == t && capability_get_address(auth) == t &&
+         capability_get_length(auth) == 1;
+}
+
+// Volatile byte wipe so the compiler cannot eliminate scrubbing of secrets or
+// teardown state under `-O2`.
+inline void wipe_bytes(void* p, size_t n) {
+  auto* d = static_cast<volatile uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) {
+    d[i] = 0;
+  }
+}
+
 }  // namespace signetos::user
 
 // Declares a fault handler: `extern "C"`, so user/entry.S finds it by name,
