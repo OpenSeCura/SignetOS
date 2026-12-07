@@ -221,7 +221,6 @@ namespace {
 SIGNETOS_MANIFEST(SCHED_MANIFEST, 256 * 1024)
 
 constexpr size_t MAX_THREADS = 128;
-constexpr size_t MAX_NODES = 64;
 
 // The most a node may owe into its next periods (BUDGETS): a tick, which is
 // as far as one pick can overrun.
@@ -261,12 +260,15 @@ struct ThreadRec {
   bool killed;            // `thread_kill` was called: `block` never sleeps it
 };
 
-// One node per page.
+// One node per page (intrusively linked so there is no fixed global node limit).
 struct alignas(16) QuotaSched {
   QuotaSched* parent;            // nullptr for the root
+  QuotaSched* next_all;          // global live-node list
+  QuotaSched* prev_all;
   uint32_t budget_us;            // C, per period T
   uint32_t period_us;            // T
   uint32_t delegated_budget_us;  // children's C, normalised to our T
+  bool live;                     // true while linked; cleared on free
   bool dying;                    // `destroy_subtree` is freeing it
   uint64_t guaranteed_until_us;  // not destroyed before this (DESTROYING)
   int64_t remaining_us;          // left this period; below 0, owed (BUDGETS)
@@ -289,11 +291,9 @@ Capability s_gate_thread_kill = nullptr;
 Capability s_gate_invoke = nullptr;
 Capability s_uart = nullptr;
 
-QuotaSched* s_nodes[MAX_NODES];
-size_t s_node_count = 0;
+QuotaSched* s_nodes_head = nullptr;
 
 ThreadRec s_threads[MAX_THREADS];
-size_t s_registered = 0;
 
 struct SchedSpinLock {
   uint64_t owner = 0;  // 0 = free, else hart + 1
@@ -371,26 +371,29 @@ uint64_t thread_tid(Capability thread) {
 
 // --- Nodes -------------------------------------------------------------------
 
-// Unseals a quota handle. Returns the node, or nullptr if it is not a live one.
+// Unseals a quota handle in O(1). Returns the live writable node, or nullptr.
 QuotaSched* open_quota(Capability handle) {
   Capability payload = sealing::unseal_with(s_seal_auth, handle);
   if (!capability_is_valid(payload) ||
-      capability_get_length(payload) != vm::PAGE_SIZE) {
+      capability_get_length(payload) != vm::PAGE_SIZE ||
+      !capability_has_perms(payload, perms::Load | perms::LoadCapability |
+                                         perms::LoadMutable)) {
     return nullptr;
   }
-  const uint64_t base = capability_get_base(payload);
-  for (size_t i = 0; i < s_node_count; ++i) {
-    if (capability_get_base(s_nodes[i]->page) == base) {
-      return s_nodes[i];
-    }
+  const auto* ro = reinterpret_cast<const QuotaSched*>(payload);
+  if (!ro->live || !capability_is_valid(ro->page)) {
+    return nullptr;
   }
-  return nullptr;
+  return reinterpret_cast<QuotaSched*>(ro->page);
 }
 
-// The node's handle: its page, sealed.
+// The node's handle: its page, sealed (read-only capability view so unseal can
+// read `live` and the writable `page` backpointer without granting Store).
 Capability seal_node(QuotaSched* n) {
-  return sealing::seal_with(s_seal_auth,
-                            capability_and_perms(n->page, perms::Load));
+  return sealing::seal_with(
+      s_seal_auth,
+      capability_and_perms(n->page, perms::Load | perms::LoadCapability |
+                                        perms::LoadMutable));
 }
 
 // Budget available to the node's own threads: what it has not delegated.
@@ -450,9 +453,6 @@ uint64_t guaranteed_until(uint64_t now, uint64_t term_us) {
 QuotaSched* alloc_node(Capability funding, QuotaSched* parent,
                        uint32_t budget_us, uint32_t period_us,
                        uint64_t guaranteed_until_us) {
-  if (s_node_count >= MAX_NODES) {
-    return nullptr;
-  }
   using FnAlloc = decltype(&sys_vm_allocate);
   Capability page =
       syscall::call<FnAlloc>(s_gate_invoke, s_gate_alloc, s_self_comp, funding,
@@ -486,21 +486,30 @@ QuotaSched* alloc_node(Capability funding, QuotaSched* parent,
   n->period_start_us = now;
   n->page = page;
   n->funding = funding;
-  s_nodes[s_node_count++] = n;
+  n->live = true;
+  n->dying = false;
+  n->prev_all = nullptr;
+  n->next_all = s_nodes_head;
+  if (s_nodes_head != nullptr) {
+    s_nodes_head->prev_all = n;
+  }
+  s_nodes_head = n;
   return n;
 }
 
-// Takes `n` out of the table and gives its page back. Nothing may point at it
-// any more.
+// Unlinks `n` and gives its page back. Nothing may point at it any more.
 void free_node(QuotaSched* n) {
-  for (size_t i = 0; i < s_node_count; ++i) {
-    if (s_nodes[i] == n) {
-      s_node_count -= 1;
-      s_nodes[i] = s_nodes[s_node_count];
-      s_nodes[s_node_count] = nullptr;
-      break;
-    }
+  if (n->prev_all != nullptr) {
+    n->prev_all->next_all = n->next_all;
+  } else if (s_nodes_head == n) {
+    s_nodes_head = n->next_all;
   }
+  if (n->next_all != nullptr) {
+    n->next_all->prev_all = n->prev_all;
+  }
+  n->prev_all = nullptr;
+  n->next_all = nullptr;
+  n->live = false;
   Capability page = n->page;
   Capability funding = n->funding;
   // The page is quarantined by the kernel, not reused; scrub what we can.
@@ -522,10 +531,10 @@ void destroy_subtree(QuotaSched* top) {
   // there when it does. Carry any overrun debt back onto `parent` so rapid
   // derive -> overrun -> destroy loops cannot erase CPU debt.
   int64_t debt_us = 0;
-  for (size_t i = 0; i < s_node_count; ++i) {
-    s_nodes[i]->dying = within(s_nodes[i], top);
-    if (s_nodes[i]->dying && s_nodes[i]->remaining_us < 0) {
-      debt_us += -s_nodes[i]->remaining_us;
+  for (QuotaSched* cur = s_nodes_head; cur != nullptr; cur = cur->next_all) {
+    cur->dying = within(cur, top);
+    if (cur->dying && cur->remaining_us < 0) {
+      debt_us += -cur->remaining_us;
     }
   }
   if (debt_us > 0) {
@@ -544,12 +553,12 @@ void destroy_subtree(QuotaSched* top) {
       t.paying = nullptr;
     }
   }
-  for (size_t i = 0; i < s_node_count;) {
-    if (s_nodes[i]->dying) {
-      free_node(s_nodes[i]);  // moves the last node into slot `i`
-    } else {
-      ++i;
+  for (QuotaSched* cur = s_nodes_head; cur != nullptr;) {
+    QuotaSched* next = cur->next_all;
+    if (cur->dying) {
+      free_node(cur);
     }
+    cur = next;
   }
 }
 
@@ -707,7 +716,6 @@ void reap(ThreadRec* t) {
   t->node = nullptr;
   t->paying = nullptr;
   __atomic_store_n(&t->state, T_FREE, __ATOMIC_SEQ_CST);
-  s_registered -= 1;
 }
 
 // True if some registered thread is on a node, so something can still run
@@ -973,8 +981,9 @@ extern "C" int64_t sched_quota_query_entry(Capability quota, Capability arg) {
         }
       }
       uint32_t children = 0;
-      for (size_t i = 0; i < s_node_count; ++i) {
-        if (s_nodes[i]->parent == n) {
+      for (const QuotaSched* cur = s_nodes_head; cur != nullptr;
+           cur = cur->next_all) {
+        if (cur->parent == n) {
           children += 1;
         }
       }
@@ -1034,7 +1043,6 @@ extern "C" int64_t sched_thread_register_entry(Capability thread,
   // Filled in before `wake`, from interrupt context, can find it.
   compiler_barrier();
   __atomic_store_n(&rec->state, T_READY, __ATOMIC_SEQ_CST);
-  s_registered += 1;
   return static_cast<int64_t>(tid);
 }
 
