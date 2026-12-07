@@ -172,7 +172,7 @@ inline bool same_text(const char* a, const char* b) {
 
 // A request names one link in /apps/<id>: a single name, not "own".
 inline bool is_request_name(const char* name) {
-  if (name[0] == '\0' || same_text(name, OWN)) {
+  if (name == nullptr || name[0] == '\0' || same_text(name, OWN)) {
     return false;
   }
   for (const char* cursor = name; *cursor != '\0'; ++cursor) {
@@ -1073,6 +1073,83 @@ inline bool wait_thread(const Starter& starter, Capability node) {
 // --- Starting and finishing
 // ------------------------------------------------------
 
+// Tears down a slot's compartment, handles (children before `app_dir`, HTTP
+// before net, all before VM quota), and VM quota.
+inline void cleanup_slot(const Starter& starter, Slot& slot) {
+  using FnQuotaDestroy = decltype(&sys_quota_vm_destroy);
+  using FnCompDestroy = decltype(&sys_compartment_destroy);
+  for (size_t i = 0; i < init::APP_CAPS_MAX; ++i) {
+    slot.request.caps[i] = nullptr;
+  }
+  if (capability_is_valid(slot.compartment)) {
+    syscall::call<FnCompDestroy>(starter.invoke, starter.compartment_destroy,
+                                 slot.compartment);
+    slot.compartment = nullptr;
+  }
+  // Close HTTP endpoints and NPU sessions before NetQuotas, child FS handles
+  // before `app_dir`, and all handles before the VM quota that funded them.
+  for (uint32_t i = 0; i < slot.extra_http_count && i < EXTRA_HTTP_MAX; ++i) {
+    if (capability_is_valid(slot.extra_http[i])) {
+      http(starter, init::HTTP_CALL_CLOSE, slot.extra_http[i]);
+    }
+    slot.extra_http[i] = nullptr;
+  }
+  slot.extra_http_count = 0;
+  for (uint32_t i = 0; i < slot.seed_count; ++i) {
+    if (((slot.http_seeds >> i) & 1) != 0 &&
+        capability_is_valid(slot.seeds[i])) {
+      http(starter, init::HTTP_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    } else if (((slot.npu_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      npu(starter, init::NPU_CALL_CLOSE, slot.seeds[i]);
+      slot.seeds[i] = nullptr;
+    }
+  }
+  for (uint32_t i = 0; i < slot.extra_net_count && i < EXTRA_NET_MAX; ++i) {
+    if (capability_is_valid(slot.extra_net[i])) {
+      net(starter, init::NET_CALL_CLOSE, slot.extra_net[i]);
+    }
+    slot.extra_net[i] = nullptr;
+  }
+  slot.extra_net_count = 0;
+  for (uint32_t i = 0; i < slot.extra_fs_count && i < EXTRA_FS_MAX; ++i) {
+    if (capability_is_valid(slot.extra_fs[i])) {
+      fs(starter, init::FS_CALL_CLOSE, slot.extra_fs[i]);
+    }
+    slot.extra_fs[i] = nullptr;
+  }
+  slot.extra_fs_count = 0;
+  for (uint32_t i = 0; i < slot.seed_count; ++i) {
+    if (((slot.fs_seeds >> i) & 1) != 0 &&
+        capability_is_valid(slot.seeds[i])) {
+      fs(starter, init::FS_CALL_CLOSE,
+         slot.seeds[i]);  // and all opened through it
+    } else if (((slot.net_seeds >> i) & 1) != 0 &&
+               capability_is_valid(slot.seeds[i])) {
+      net(starter, init::NET_CALL_CLOSE, slot.seeds[i]);
+    }
+    slot.seeds[i] = nullptr;
+  }
+  slot.seed_count = 0;
+  slot.fs_seeds = 0;
+  slot.net_seeds = 0;
+  slot.http_seeds = 0;
+  slot.npu_seeds = 0;
+  if (capability_is_valid(slot.app_dir)) {
+    fs(starter, init::FS_CALL_CLOSE, slot.app_dir);
+    slot.app_dir = nullptr;
+  }
+  if (capability_is_valid(slot.quota)) {
+    if (syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
+                                      slot.quota) != 0) {
+      out(starter,
+          "[run]      WARNING: the program's VM quota would not destroy\n");
+    }
+    slot.quota = nullptr;
+  }
+}
+
 // Starts program `name` (<name>.bin in `bin`) in `slot` and leaves it
 // running; `finish` waits for it and takes it down. False if it could not be
 // started, and then nothing of it is left open or running. `caps` (at most
@@ -1081,11 +1158,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
                   const Pick* picks, size_t pick_count, const char* args,
                   const Capability* caps = nullptr, size_t cap_count = 0) {
   using FnQuotaDerive = decltype(&sys_quota_vm_derive);
-  using FnQuotaDestroy = decltype(&sys_quota_vm_destroy);
-  using FnCompDestroy = decltype(&sys_compartment_destroy);
   slot.fs_seeds = 0;
   slot.net_seeds = 0;
   slot.http_seeds = 0;
+  slot.npu_seeds = 0;
   slot.seed_count = 0;
   slot.extra_fs_count = 0;
   slot.extra_http_count = 0;
@@ -1272,152 +1348,43 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   }
 
   // Anything built before a refusal goes back here.
-  slot.quota = nullptr;
-  for (size_t i = 0; i < init::APP_CAPS_MAX; ++i) {
-    slot.request.caps[i] = nullptr;
-  }
   if (capability_is_valid(node)) {
     invoke<int64_t>(starter.invoke, starter.sched_destroy, starter.sched_quota,
                     node);
   }
-  if (capability_is_valid(compartment)) {
-    syscall::call<FnCompDestroy>(starter.invoke, starter.compartment_destroy,
-                                 compartment);
-  }
-  if (capability_is_valid(app_dir.handle)) {
-    fs(starter, init::FS_CALL_CLOSE, app_dir.handle);
-    app_dir.handle = nullptr;
-  }
-  // Close HTTP handles before net handles so NetQuotas stay live while closed.
-  for (uint32_t i = 0; i < slot.seed_count; ++i) {
-    if (((slot.http_seeds >> i) & 1) != 0 &&
-        capability_is_valid(slot.seeds[i])) {
-      http(starter, init::HTTP_CALL_CLOSE, slot.seeds[i]);
-      slot.seeds[i] = nullptr;
-    } else if (((slot.npu_seeds >> i) & 1) != 0 &&
-               capability_is_valid(slot.seeds[i])) {
-      npu(starter, init::NPU_CALL_CLOSE, slot.seeds[i]);
-      slot.seeds[i] = nullptr;
-    }
-  }
-  for (uint32_t i = 0; i < slot.seed_count; ++i) {
-    if (((slot.fs_seeds >> i) & 1) != 0 &&
-        capability_is_valid(slot.seeds[i])) {
-      fs(starter, init::FS_CALL_CLOSE, slot.seeds[i]);
-    } else if (((slot.net_seeds >> i) & 1) != 0 &&
-               capability_is_valid(slot.seeds[i])) {
-      net(starter, init::NET_CALL_CLOSE, slot.seeds[i]);
-    }
-    slot.seeds[i] = nullptr;
-  }
-  slot.seed_count = 0;
-  slot.fs_seeds = 0;
-  slot.net_seeds = 0;
-  slot.http_seeds = 0;
-  slot.npu_seeds = 0;
-  if (capability_is_valid(quota) &&
-      syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
-                                    quota) != 0) {
-    out(starter,
-        "[run]      WARNING: the program's VM quota would not destroy\n");
-  }
+  slot.compartment = compartment;
+  slot.app_dir = app_dir.handle;
+  app_dir.handle = nullptr;
+  slot.quota = quota;
+  cleanup_slot(starter, slot);
   return false;
 }
 
 // Waits for the program `start` began in `slot` to end, then takes down its
 // compartment, handles and VM quota. `*status` is what the program returned.
 inline bool finish(const Starter& starter, Slot& slot, int64_t* status) {
-  using FnQuotaDestroy = decltype(&sys_quota_vm_destroy);
-  using FnCompDestroy = decltype(&sys_compartment_destroy);
   const bool ok = wait_thread(starter, slot.node);
-  slot.node = nullptr;  // destroyed by the wait, or left as it would not go
   *status = slot.request.status;
-  for (size_t i = 0; i < init::APP_CAPS_MAX; ++i) {
-    slot.request.caps[i] = nullptr;
+  if (!ok) {
+    out(starter,
+        "[run]      WARNING: skipping teardown; thread may still be running\n");
+    return false;
   }
+  slot.node = nullptr;  // destroyed by wait_thread
+  cleanup_slot(starter, slot);
 
-  // Its fs handles go before the VM quota that paid for them.
-  if (capability_is_valid(slot.compartment)) {
-    syscall::call<FnCompDestroy>(starter.invoke, starter.compartment_destroy,
-                                 slot.compartment);
-    slot.compartment = nullptr;
+  out(starter, "[run]      ");
+  out(starter, slot.program);
+  if (*status == NOT_RUN) {
+    out(starter, " returned without a status\n");
+  } else if (*status < 0) {
+    out_dec(starter, " exited with status -", static_cast<uint64_t>(-*status),
+            "\n");
+  } else {
+    out_dec(starter, " exited with status ", static_cast<uint64_t>(*status),
+            "\n");
   }
-  if (capability_is_valid(slot.app_dir)) {
-    fs(starter, init::FS_CALL_CLOSE, slot.app_dir);
-    slot.app_dir = nullptr;
-  }
-  // Close HTTP endpoints before NetQuotas, and all handles before VM quota.
-  for (uint32_t i = 0; i < slot.extra_http_count && i < EXTRA_HTTP_MAX; ++i) {
-    if (capability_is_valid(slot.extra_http[i])) {
-      http(starter, init::HTTP_CALL_CLOSE, slot.extra_http[i]);
-    }
-    slot.extra_http[i] = nullptr;
-  }
-  slot.extra_http_count = 0;
-  for (uint32_t i = 0; i < slot.seed_count; ++i) {
-    if (((slot.http_seeds >> i) & 1) != 0 &&
-        capability_is_valid(slot.seeds[i])) {
-      http(starter, init::HTTP_CALL_CLOSE, slot.seeds[i]);
-      slot.seeds[i] = nullptr;
-    } else if (((slot.npu_seeds >> i) & 1) != 0 &&
-               capability_is_valid(slot.seeds[i])) {
-      npu(starter, init::NPU_CALL_CLOSE, slot.seeds[i]);
-      slot.seeds[i] = nullptr;
-    }
-  }
-  for (uint32_t i = 0; i < slot.extra_net_count && i < EXTRA_NET_MAX; ++i) {
-    if (capability_is_valid(slot.extra_net[i])) {
-      net(starter, init::NET_CALL_CLOSE, slot.extra_net[i]);
-    }
-    slot.extra_net[i] = nullptr;
-  }
-  slot.extra_net_count = 0;
-  for (uint32_t i = 0; i < slot.extra_fs_count && i < EXTRA_FS_MAX; ++i) {
-    if (capability_is_valid(slot.extra_fs[i])) {
-      fs(starter, init::FS_CALL_CLOSE, slot.extra_fs[i]);
-    }
-    slot.extra_fs[i] = nullptr;
-  }
-  slot.extra_fs_count = 0;
-  for (uint32_t i = 0; i < slot.seed_count; ++i) {
-    if (((slot.fs_seeds >> i) & 1) != 0 &&
-        capability_is_valid(slot.seeds[i])) {
-      fs(starter, init::FS_CALL_CLOSE,
-         slot.seeds[i]);  // and all opened through it
-    } else if (((slot.net_seeds >> i) & 1) != 0 &&
-               capability_is_valid(slot.seeds[i])) {
-      net(starter, init::NET_CALL_CLOSE, slot.seeds[i]);
-    }
-    slot.seeds[i] = nullptr;
-  }
-  slot.seed_count = 0;
-  slot.fs_seeds = 0;
-  slot.net_seeds = 0;
-  slot.http_seeds = 0;
-  slot.npu_seeds = 0;
-  if (capability_is_valid(slot.quota)) {
-    if (syscall::call<FnQuotaDestroy>(starter.invoke, starter.quota_vm_destroy,
-                                      slot.quota) != 0) {
-      out(starter,
-          "[run]      WARNING: the program's VM quota would not destroy\n");
-    }
-    slot.quota = nullptr;
-  }
-
-  if (ok) {
-    out(starter, "[run]      ");
-    out(starter, slot.program);
-    if (*status == NOT_RUN) {
-      out(starter, " returned without a status\n");
-    } else if (*status < 0) {
-      out_dec(starter, " exited with status -", static_cast<uint64_t>(-*status),
-              "\n");
-    } else {
-      out_dec(starter, " exited with status ", static_cast<uint64_t>(*status),
-              "\n");
-    }
-  }
-  return ok;
+  return true;
 }
 
 // Runs program `name` (<name>.bin in `bin`) with `picks` for this run, and
@@ -1513,19 +1480,17 @@ inline int64_t link(const Starter& starter, const char* name,
 // Removes the link for `request` of program `name`.
 inline int64_t unlink(const Starter& starter, const char* name,
                       const char* request) {
+  if (name == nullptr || !is_request_name(request)) {
+    return init::FS_BAD_REQUEST;
+  }
   Scratch program(starter, text_length(name) + 1);
   if (program.text == nullptr) {
     return init::FS_NO_MEMORY;
   }
   program_name(name, program.text);
   char id[ID_MAX];
-  if (same_text(request, OWN) || !find_id(starter, program.text, id)) {
+  if (!find_id(starter, program.text, id)) {
     return init::FS_NOT_FOUND;
-  }
-  for (const char* cursor = request; *cursor != '\0'; ++cursor) {
-    if (*cursor == '/') {
-      return init::FS_BAD_REQUEST;
-    }
   }
   ScopedHandle app_dir(starter);
   app_dir.handle = fs<Capability>(starter, init::FS_CALL_OPEN, starter.apps,
