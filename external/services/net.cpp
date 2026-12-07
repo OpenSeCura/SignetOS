@@ -379,16 +379,12 @@ void zero_bytes(void* dst, size_t n) {
   for (; i < n; ++i) p[i] = 0;
 }
 
-uint64_t room(Capability cap) {
-  const uint64_t base = capability_get_base(cap);
-  const uint64_t end = base + capability_get_length(cap);
-  const uint64_t addr = capability_get_address(cap);
-  return (addr < base || addr > end) ? 0 : end - addr;
+bool buffer_ok(Capability buf, uint64_t need, uint64_t bytes) {
+  return cap_buffer_ok(buf, need, static_cast<size_t>(bytes));
 }
 
-bool buffer_ok(Capability buf, uint64_t need, uint64_t bytes) {
-  return capability_is_valid(buf) && !sealing::is_sealed(buf) &&
-         capability_has_perms(buf, need) && room(buf) >= bytes;
+bool mem_quota_ok(Capability q) {
+  return is_global_sealed(OType::QuotaVm, q, perms::Load);
 }
 
 inline uint64_t read_time() {
@@ -550,7 +546,7 @@ void wake(uint64_t tid) {
 }
 
 Capability vm_alloc_bytes(Capability funding, size_t bytes) {
-  if (!sealing::is_sealed_as(OType::QuotaVm, funding)) return nullptr;
+  if (!mem_quota_ok(funding)) return nullptr;
   using FnAlloc = decltype(&sys_vm_allocate);
   return syscall::call<FnAlloc>(s_gate_invoke, s_gate_alloc, s_self_comp,
                                 funding, bytes, 0);
@@ -676,13 +672,13 @@ int64_t open_handle(Capability cap, uint32_t expected_kind, uint32_t needed,
                     Handle** out) {
   uint32_t kind = 0;
   Capability auth = nullptr;
-  if (sealing::is_sealed_as(OType::NetQuota, cap)) {
+  if (is_global_sealed(OType::NetQuota, cap)) {
     kind = init::NET_KIND_QUOTA;
     auth = s_seal_quota;
-  } else if (sealing::is_sealed_as(OType::NetReach, cap)) {
+  } else if (is_global_sealed(OType::NetReach, cap)) {
     kind = init::NET_KIND_REACH;
     auth = s_seal_reach;
-  } else if (sealing::is_sealed_as(OType::NetSocket, cap)) {
+  } else if (is_global_sealed(OType::NetSocket, cap)) {
     kind = init::NET_KIND_SOCKET;
     auth = s_seal_socket;
   } else {
@@ -1865,11 +1861,10 @@ extern "C" int64_t net_close_entry(Capability cap) {
 
 extern "C" Capability net_quota_entry(Capability parent_cap, Capability spec_cap,
                                       Capability mem_quota) {
-  if (!buffer_ok(spec_cap, perms::Load, sizeof(init::NetQuotaSpec)) ||
-      !sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  const auto* in = open_struct<const init::NetQuotaSpec>(spec_cap, perms::Load);
+  if (in == nullptr || !mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
-  const auto* in = static_cast<const init::NetQuotaSpec*>(spec_cap);
   const uint64_t tx = in->tx_bytes;
   const uint64_t rx = in->rx_bytes;
   const uint32_t socks = in->sockets;
@@ -1925,16 +1920,17 @@ extern "C" Capability net_quota_entry(Capability parent_cap, Capability spec_cap
 
 extern "C" Capability net_derive_entry(Capability from_cap, Capability reach_cap,
                                        uint32_t rights, Capability mem_quota) {
-  if (!sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  if (!mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   const bool has_reach = capability_is_valid(reach_cap);
   init::NetReach nr{};
   if (has_reach) {
-    if (!buffer_ok(reach_cap, perms::Load, sizeof(init::NetReach))) {
+    const auto* r = open_struct<const init::NetReach>(reach_cap, perms::Load);
+    if (r == nullptr) {
       return init::status_cap(init::NET_BAD_REQUEST);
     }
-    init::reach_set(&nr, *static_cast<const init::NetReach*>(reach_cap));
+    init::reach_set(&nr, *r);
     nr.addr &= init::reach_mask(nr.bits);
   }
 
@@ -2023,7 +2019,7 @@ extern "C" int64_t net_stat_entry(Capability cap, Capability out_cap) {
 extern "C" Capability net_open_entry(Capability reach_cap, Capability payer_cap,
                                      uint64_t local_port, Capability mem_quota) {
   if (!s_present) return init::status_cap(init::NET_NO_DEVICE);
-  if (local_port > 65535 || !sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  if (local_port > 65535 || !mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   LockScope locked;
@@ -2166,8 +2162,12 @@ extern "C" int64_t net_recvfrom_entry(Capability sock_cap, Capability buf,
                                       uint64_t cap, Capability from,
                                       uint64_t timeout_us) {
   if (!s_present) return init::NET_NO_DEVICE;
-  if (!buffer_ok(buf, perms::Store, cap) ||
-      (capability_is_valid(from) && !buffer_ok(from, perms::Store, sizeof(init::NetAddr)))) {
+  init::NetAddr* from_out = nullptr;
+  if (capability_is_valid(from)) {
+    from_out = open_struct<init::NetAddr>(from, perms::Store);
+    if (from_out == nullptr) return init::NET_BAD_REQUEST;
+  }
+  if (!buffer_ok(buf, perms::Store, cap)) {
     return init::NET_BAD_REQUEST;
   }
   const uint64_t start = now_us();
@@ -2226,10 +2226,9 @@ extern "C" int64_t net_recvfrom_entry(Capability sock_cap, Capability buf,
 
   if (res >= 0) {
     copy_bytes(static_cast<uint8_t*>(buf), got.data, static_cast<size_t>(res));
-    if (capability_is_valid(from)) {
-      auto* a = static_cast<init::NetAddr*>(from);
-      a->ip = got.src_ip;
-      a->port = got.src_port;
+    if (from_out != nullptr) {
+      from_out->ip = got.src_ip;
+      from_out->port = got.src_port;
     }
   }
   return res;
@@ -2242,7 +2241,7 @@ extern "C" Capability net_connect_entry(Capability reach_cap, Capability payer_c
                                         Capability mem_quota) {
   if (!s_present) return init::status_cap(init::NET_NO_DEVICE);
   if (ip > 0xffffffffu || port == 0 || port > 65535 ||
-      !sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+      !mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   const uint32_t dst_ip = static_cast<uint32_t>(ip);
@@ -2367,7 +2366,7 @@ extern "C" Capability net_connect_entry(Capability reach_cap, Capability payer_c
 extern "C" Capability net_listen_entry(Capability reach_cap, Capability payer_cap,
                                        uint64_t port, Capability mem_quota) {
   if (!s_present) return init::status_cap(init::NET_NO_DEVICE);
-  if (port == 0 || port > 65535 || !sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  if (port == 0 || port > 65535 || !mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   LockScope locked;
@@ -2403,7 +2402,7 @@ extern "C" Capability net_listen_entry(Capability reach_cap, Capability payer_ca
 extern "C" Capability net_accept_entry(Capability listener_cap, Capability payer_cap,
                                        uint64_t timeout_us, Capability mem_quota) {
   if (!s_present) return init::status_cap(init::NET_NO_DEVICE);
-  if (!sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  if (!mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   const uint64_t start = now_us();
@@ -2739,7 +2738,7 @@ extern "C" int64_t net_recv_entry(Capability sock_cap, Capability buf,
 
 extern "C" Capability net_ring_entry(Capability sock_cap, Capability mem_quota) {
   if (!s_present) return init::status_cap(init::NET_NO_DEVICE);
-  if (!sealing::is_sealed_as(OType::QuotaVm, mem_quota)) {
+  if (!mem_quota_ok(mem_quota)) {
     return init::status_cap(init::NET_BAD_REQUEST);
   }
   LockScope locked;
@@ -3087,21 +3086,26 @@ extern "C" int64_t compartment_main(Capability arg) {
   s_lock_wake    = rw[SLOT_LOCK_WAKE];
   Capability gate_sentry = rw[SLOT_SYS_SENTRY];
 
-  const auto seal_both = perms::Seal | perms::Unseal;
   if (!sealing::is_sealed_as(OType::Compartment, s_self_comp) ||
-      !capability_has_perms(s_seal_quota, seal_both) ||
-      !capability_has_perms(s_seal_reach, seal_both) ||
-      !capability_has_perms(s_seal_socket, seal_both)) {
+      !authority_ok(s_seal_quota, OType::NetQuota) ||
+      !authority_ok(s_seal_reach, OType::NetReach) ||
+      !authority_ok(s_seal_socket, OType::NetSocket) ||
+      !is_global_sealed(OType::EntryPoint, s_sched_block) ||
+      !is_global_sealed(OType::EntryPoint, s_sched_wake) ||
+      !is_global_sealed(OType::EntryPoint, s_lock_wait) ||
+      !is_global_sealed(OType::EntryPoint, s_lock_wake)) {
     out("[net]      missing seeds; network service disabled\n");
     return init::NET_BAD_REQUEST;
   }
-  if (!capability_is_valid(arg) || sealing::is_sealed(arg) ||
-      !capability_has_perms(arg, perms::Load | perms::Store) ||
+  auto* iface = open_struct<init::NetInterface>(
+      arg, perms::Load | perms::Store | perms::LoadCapability |
+               perms::StoreCapability);
+  if (iface == nullptr ||
+      capability_get_address(arg) != capability_get_base(arg) ||
       capability_get_length(arg) != sizeof(init::NetInterface)) {
     out("[net]      no NetInterface handshake; network service disabled\n");
     return init::NET_BAD_REQUEST;
   }
-  auto* iface = static_cast<init::NetInterface*>(arg);
   iface->root_reach = nullptr;
   iface->root_quota = nullptr;
   iface->rx_thread = nullptr;
@@ -3138,6 +3142,7 @@ extern "C" int64_t compartment_main(Capability arg) {
                                 reinterpret_cast<const void*>(&net_rx_entry));
   iface->stop = mint_entry(s_gate_invoke, gate_sentry, s_self_comp,
                            reinterpret_cast<const void*>(&net_stop_entry));
+  rw[SLOT_SYS_SENTRY] = nullptr;
 
   Capability qpage = vm_alloc_bytes(iface->memory_quota, vm::PAGE_SIZE);
   Capability rpage = vm_alloc_bytes(iface->memory_quota, vm::PAGE_SIZE);
@@ -3181,8 +3186,8 @@ extern "C" int64_t compartment_main(Capability arg) {
   s_net_secret = mix64(s_net_secret ^ capability_get_address(qpage) ^
                        capability_get_address(rpage));
 
-  if (!sealing::is_sealed_as(OType::EntryPoint, s_nic_send) ||
-      !sealing::is_sealed_as(OType::EntryPoint, s_nic_recv) || s_ip == 0) {
+  if (!is_global_sealed(OType::EntryPoint, s_nic_send) ||
+      !is_global_sealed(OType::EntryPoint, s_nic_recv) || s_ip == 0) {
     out("[net]      no network device; sockets disabled\n");
     return iface->status;
   }
