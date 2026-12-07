@@ -1438,7 +1438,8 @@ extern "C" Capability sched_irq_route_entry(uint64_t source) {
     return nullptr;
   }
   // The route is in place before the source can fire.
-  s_routes[n].source = static_cast<uint32_t>(source);
+  __atomic_store_n(&s_routes[n].source, static_cast<uint32_t>(source),
+                   __ATOMIC_RELEASE);
   *plic_reg(platform::PLIC_PRIORITY + 4 * source) = 1;  // lowest non-zero
   volatile uint32_t* word = plic_enable_word(static_cast<uint32_t>(source));
   *word = *word | (1u << (source % 32));
