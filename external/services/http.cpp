@@ -23,6 +23,7 @@
  * attached credential header.
  */
 
+#include "handle_tree.hpp"
 #include "runtime.hpp"
 
 namespace signetos::user {
@@ -354,26 +355,10 @@ Endpoint* unseal_endpoint(Capability h) {
 }
 
 void attach_endpoint(Endpoint* child, Endpoint* parent) {
-  child->parent = parent;
-  if (parent == nullptr) return;
-  child->next_sibling = parent->first_child;
-  parent->first_child = child;
+  htree::attach(child, parent);
 }
 
-void detach_endpoint(Endpoint* ep) {
-  Endpoint* parent = ep->parent;
-  if (parent == nullptr) return;
-  Endpoint** pp = &parent->first_child;
-  while (*pp != nullptr) {
-    if (*pp == ep) {
-      *pp = ep->next_sibling;
-      break;
-    }
-    pp = &(*pp)->next_sibling;
-  }
-  ep->parent = nullptr;
-  ep->next_sibling = nullptr;
-}
+void detach_endpoint(Endpoint* ep) { htree::detach(ep); }
 
 void destroy_endpoint_now(Endpoint* ep) {
   Capability page = ep->page;
@@ -382,38 +367,30 @@ void destroy_endpoint_now(Endpoint* ep) {
   vm_free_page(funding, page);
 }
 
-// Marks `root` and all descendants closed, wipes secrets, closes any owned
-// NetReach handles (returning them in `reaches_to_close` so `net.close` runs
-// outside `s_lock`), and frees endpoints with refcount == 0.
-void close_tree_locked(Endpoint* root, Capability* reaches_to_close,
-                       size_t* reach_count, size_t reach_cap) {
-  detach_endpoint(root);
-  Endpoint* stack[64];
-  size_t sp = 0;
-  stack[sp++] = root;
-  while (sp > 0) {
-    Endpoint* cur = stack[--sp];
-    while (cur->first_child != nullptr) {
-      Endpoint* ch = cur->first_child;
-      cur->first_child = ch->next_sibling;
-      ch->parent = nullptr;
-      ch->next_sibling = nullptr;
-      if (sp < 64) stack[sp++] = ch;
-    }
+// Marks `root` and all descendants closed in O(1) space (no fixed stack cap),
+// wipes secrets, collects any endpoints owning a NetReach onto an intrusive
+// list so `net.close` runs outside `s_lock` without truncation, and frees
+// unreferenced endpoints immediately.
+Endpoint* close_tree_locked(Endpoint* root) {
+  Endpoint* pending_reaches = nullptr;
+  htree::revoke_postorder(root, [&](Endpoint* cur) {
     cur->is_open = 0;
     cur->has_cred = 0;
     secure_zero(cur->cred_header, sizeof(cur->cred_header));
     if (cur->owns_net_reach != 0 && capability_is_valid(cur->net_reach)) {
-      if (*reach_count < reach_cap) {
-        reaches_to_close[(*reach_count)++] = cur->net_reach;
-      }
-      cur->net_reach = nullptr;
       cur->owns_net_reach = 0;
+      cur->refcount += 1;  // pin until caller closes `cur->net_reach` outside s_lock
+      cur->next_sibling = pending_reaches;
+      pending_reaches = cur;
+      return;
     }
+    cur->owns_net_reach = 0;
+    cur->net_reach = nullptr;
     if (cur->refcount == 0) {
       destroy_endpoint_now(cur);
     }
-  }
+  });
+  return pending_reaches;
 }
 
 void release_ep_ref(Endpoint* ep) {
@@ -810,17 +787,24 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
 
 extern "C" int64_t http_close_entry(Capability ep_cap) {
   if (!s_online) return init::HTTP_INVALID;
-  Capability reaches[16];
-  size_t reach_count = 0;
+  Endpoint* pending_reaches = nullptr;
   {
     LockScope locked;
     if (!locked.taken) return init::HTTP_BUSY;
     Endpoint* ep = unseal_endpoint(ep_cap);
     if (ep == nullptr || ep->is_open == 0) return init::HTTP_INVALID;
-    close_tree_locked(ep, reaches, &reach_count, 16);
+    pending_reaches = close_tree_locked(ep);
   }
-  for (size_t i = 0; i < reach_count; ++i) {
-    invoke<int64_t>(s_invoke, s_net_close, reaches[i]);
+  while (pending_reaches != nullptr) {
+    Endpoint* cur = pending_reaches;
+    pending_reaches = cur->next_sibling;
+    cur->next_sibling = nullptr;
+    Capability reach = cur->net_reach;
+    cur->net_reach = nullptr;
+    if (capability_is_valid(reach)) {
+      invoke<int64_t>(s_invoke, s_net_close, reach);
+    }
+    release_ep_ref(cur);
   }
   return init::HTTP_OK;
 }
