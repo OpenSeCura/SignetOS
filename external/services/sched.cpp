@@ -227,6 +227,10 @@ constexpr size_t MAX_NODES = 64;
 // as far as one pick can overrun.
 constexpr int64_t MAX_DEBT_US = static_cast<int64_t>(irq::TICK_US);
 
+// Minimum period for derived CPU quotas so tiny periods (e.g. 1 us) cannot
+// jump ahead of all system services under earliest-period-end scheduling.
+constexpr uint32_t MIN_PERIOD_US = 1'000;
+
 // `time` ticks per microsecond; populated from `SchedInterface::timebase_hz`
 // (`/cpus` `timebase-frequency` in the DTB, fallback 10 MHz).
 uint64_t s_ticks_per_us = 10;
@@ -461,8 +465,25 @@ QuotaSched* alloc_node(Capability funding, QuotaSched* parent,
   n->budget_us = budget_us;
   n->period_us = period_us;
   n->guaranteed_until_us = guaranteed_until_us;
-  n->remaining_us = budget_us;
-  n->period_start_us = now_us();
+  const uint64_t now = now_us();
+  if (parent == nullptr) {
+    n->remaining_us = budget_us;
+  } else {
+    replenish(parent, now);
+    if (parent->remaining_us <= 0) {
+      // Do not conjure fresh CPU budget out of an overdrawn parent.
+      n->remaining_us = 0;
+    } else {
+      const uint64_t parent_rem = static_cast<uint64_t>(parent->remaining_us);
+      const uint64_t prorated = (parent_rem * period_us) / parent->period_us;
+      uint64_t initial = prorated < budget_us ? prorated : budget_us;
+      if (initial > parent_rem) {
+        initial = parent_rem;
+      }
+      n->remaining_us = static_cast<int64_t>(initial);
+    }
+  }
+  n->period_start_us = now;
   n->page = page;
   n->funding = funding;
   s_nodes[s_node_count++] = n;
@@ -498,9 +519,22 @@ void destroy_subtree(QuotaSched* top) {
       parent->delegated_budget_us,
       normalised_share(top->budget_us, top->period_us, parent->period_us));
   // Marked first: `within` walks up through parents, which must still be
-  // there when it does.
+  // there when it does. Carry any overrun debt back onto `parent` so rapid
+  // derive -> overrun -> destroy loops cannot erase CPU debt.
+  int64_t debt_us = 0;
   for (size_t i = 0; i < s_node_count; ++i) {
     s_nodes[i]->dying = within(s_nodes[i], top);
+    if (s_nodes[i]->dying && s_nodes[i]->remaining_us < 0) {
+      debt_us += -s_nodes[i]->remaining_us;
+    }
+  }
+  if (debt_us > 0) {
+    const int64_t min_rem =
+        -(static_cast<int64_t>(parent->budget_us) + MAX_DEBT_US);
+    parent->remaining_us =
+        (parent->remaining_us - debt_us < min_rem)
+            ? min_rem
+            : parent->remaining_us - debt_us;
   }
   for (ThreadRec& t : s_threads) {
     if (t.node != nullptr && t.node->dying) {
@@ -842,7 +876,8 @@ extern "C" int64_t sched_quota_derive_entry(Capability arg) {
             : nullptr;
     if (parent == nullptr) {
       status = init::SCHED_INVALID_QUOTA;
-    } else if (budget_us == 0 || period_us == 0 || budget_us > period_us ||
+    } else if (budget_us == 0 || period_us < MIN_PERIOD_US ||
+               budget_us > period_us ||
                !is_global_sealed(OType::QuotaVm, funding_cap, perms::Load)) {
       status = init::SCHED_BAD_REQUEST;
     } else {
@@ -867,6 +902,16 @@ extern "C" int64_t sched_quota_derive_entry(Capability arg) {
         } else {
           parent->delegated_budget_us += static_cast<uint32_t>(
               normalised_share(budget_us, period_us, parent->period_us));
+          if (n->remaining_us > 0) {
+            int64_t given = static_cast<int64_t>(normalised_share(
+                static_cast<uint64_t>(n->remaining_us), period_us,
+                parent->period_us));
+            if (n->remaining_us > given) {
+              given = n->remaining_us;
+            }
+            parent->remaining_us =
+                (parent->remaining_us > given) ? parent->remaining_us - given : 0;
+          }
           // The parent's own threads just lost bandwidth; cap what is left.
           if (parent->remaining_us > own_budget(parent)) {
             parent->remaining_us = own_budget(parent);
