@@ -270,6 +270,7 @@ struct HeldSlot {
   uint64_t* quota_lock;
   Socket* sock_ref;
   Handle* handle_ref;
+  uint32_t owns_ring_busy;
 };
 
 // --- Service state ----------------------------------------------------------
@@ -319,8 +320,8 @@ alignas(16) uint8_t s_rx_buf[init::NET_MAX_QUEUES][init::NIC_BATCH_MAX * RX_FRAM
 constexpr size_t TX_BATCH_MAX = 8;
 constexpr size_t TX_POOL_SLOTS = 4;
 struct alignas(16) TxScratch {
-  uint32_t busy;
-  uint32_t pad_[3];
+  uint64_t owner_tid;
+  uint64_t pad_;
   init::NicPktDesc descs[TX_BATCH_MAX];
   uint8_t buf[TX_BATCH_MAX * RX_FRAME_STRIDE];
 };
@@ -329,9 +330,11 @@ TxScratch s_tx_pool[TX_POOL_SLOTS];
 struct TxScratchScope {
   TxScratch* p;
   TxScratchScope() : p(nullptr) {
+    const uint64_t me = self_tid();
+    const uint64_t tag = me != 0 ? me : 1;
     for (size_t i = 0; i < TX_POOL_SLOTS; ++i) {
-      uint32_t zero = 0;
-      if (__atomic_compare_exchange_n(&s_tx_pool[i].busy, &zero, uint32_t{1},
+      uint64_t zero = 0;
+      if (__atomic_compare_exchange_n(&s_tx_pool[i].owner_tid, &zero, tag,
                                       false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         p = &s_tx_pool[i];
         return;
@@ -339,7 +342,7 @@ struct TxScratchScope {
     }
   }
   ~TxScratchScope() {
-    if (p != nullptr) __atomic_store_n(&p->busy, uint32_t{0}, __ATOMIC_RELEASE);
+    if (p != nullptr) __atomic_store_n(&p->owner_tid, uint64_t{0}, __ATOMIC_RELEASE);
   }
 };
 
@@ -349,6 +352,7 @@ uint64_t s_drop_reach = 0, s_drop_quota = 0, s_drop_full = 0, s_drop_noport = 0;
 uint64_t s_echo_replies = 0;
 
 uint64_t s_lock = 0;  // table lock: s_lock -> Socket::lock -> QuotaNode::lock
+bool s_lock_poisoned = false;
 HeldSlot s_held[HELD_MAX];
 
 // --- Low-level helpers ------------------------------------------------------
@@ -461,6 +465,12 @@ uint16_t tcp_checksum(uint32_t src, uint32_t dst, const uint8_t* seg, size_t n) 
   return fold_sum(sum, seg, n);
 }
 
+uint16_t udp_checksum(uint32_t src, uint32_t dst, const uint8_t* seg, size_t n) {
+  const uint64_t sum = (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) +
+                       IPPROTO_UDP + static_cast<uint32_t>(n);
+  return fold_sum(sum, seg, n);
+}
+
 // --- Lock tracking & fault cleanup ------------------------------------------
 
 HeldSlot* held_acquire() {
@@ -473,6 +483,7 @@ HeldSlot* held_acquire() {
       s_held[i].quota_lock = nullptr;
       s_held[i].sock_ref = nullptr;
       s_held[i].handle_ref = nullptr;
+      s_held[i].owns_ring_busy = 0;
       return &s_held[i];
     }
   }
@@ -485,17 +496,26 @@ void held_release(HeldSlot* hs) {
   hs->quota_lock = nullptr;
   hs->sock_ref = nullptr;
   hs->handle_ref = nullptr;
+  hs->owns_ring_busy = 0;
   __atomic_store_n(&hs->tid, uint64_t{0}, __ATOMIC_RELEASE);
 }
 
 struct LockScope {
   bool taken;
   LockScope() {
+    if (__atomic_load_n(&s_lock_poisoned, __ATOMIC_ACQUIRE)) {
+      taken = false;
+      return;
+    }
     const int64_t st = lock(s_gate_invoke, s_lock_wait, &s_lock);
     if (st == init::SCHED_OWNER_DEAD) {
-      out("[net]      WARNING: a thread ended holding the net lock\n");
+      __atomic_store_n(&s_lock_poisoned, true, __ATOMIC_RELEASE);
+      unlock(s_gate_invoke, s_lock_wake, &s_lock);
+      out("[net]      ERROR: a thread ended holding the net lock; refusing calls\n");
+      taken = false;
+      return;
     }
-    taken = st == init::SCHED_OK || st == init::SCHED_OWNER_DEAD;
+    taken = st == init::SCHED_OK;
   }
   ~LockScope() {
     if (taken) unlock(s_gate_invoke, s_lock_wake, &s_lock);
@@ -532,13 +552,18 @@ struct QuotaLockScope {
   }
 };
 
-int64_t sleep_unlocked_word(uint64_t* word, HeldSlot* hs, uint64_t us) {
-  if (hs != nullptr) hs->sock_lock = nullptr;
-  unlock(s_gate_invoke, s_lock_wake, word);
+int64_t sleep_unlocked_word(SockLockScope& sl, uint64_t us) {
+  if (sl.hs != nullptr) sl.hs->sock_lock = nullptr;
+  sl.taken = false;
+  unlock(s_gate_invoke, s_lock_wake, sl.word);
   const int64_t st = invoke<int64_t>(s_gate_invoke, s_sched_block, us);
-  (void)lock(s_gate_invoke, s_lock_wait, word);
-  if (hs != nullptr) hs->sock_lock = word;
-  return st;
+  const int64_t lst = lock(s_gate_invoke, s_lock_wait, sl.word);
+  if (lst == init::SCHED_OK || lst == init::SCHED_OWNER_DEAD) {
+    sl.taken = true;
+    if (sl.hs != nullptr) sl.hs->sock_lock = sl.word;
+    return st;
+  }
+  return init::SCHED_KILLED;
 }
 
 void wake(uint64_t tid) {
@@ -1014,7 +1039,11 @@ void arp_learn(uint32_t ip, const uint8_t* mac) {
   LockScope locked;
   if (!locked.taken) return;
   for (ArpEntry& e : s_arp) {
-    if (e.valid != 0 && e.ip == ip) { copy_mac(e.mac, mac); return; }
+    if (e.valid != 0 && e.ip == ip) {
+      // Pin the first learned gateway MAC so unsolicited LAN frames cannot spoof it.
+      if (ip != s_gateway) copy_mac(e.mac, mac);
+      return;
+    }
   }
   for (size_t i = 0; i < ARP_ENTRIES; ++i) {
     const size_t idx = (s_arp_next + i) % ARP_ENTRIES;
@@ -1388,12 +1417,16 @@ void echo_reply(const uint8_t* f, const uint8_t* ip, size_t ihl, size_t ip_len) 
   }
 }
 
-void deliver_udp(uint32_t src_ip, const uint8_t* u, size_t n) {
+void deliver_udp(uint32_t src_ip, const uint8_t* u, size_t n, uint32_t pkt_flags) {
   if (n < UDP_HDR) return;
   const uint16_t src_port = rd16(u);
   const uint16_t dst_port = rd16(u + 2);
   const size_t udp_len = rd16(u + 4);
   if (udp_len < UDP_HDR || udp_len > n) return;
+  if (rd16(u + 6) != 0 && (pkt_flags & init::NIC_PKT_CSUM_OK) == 0 &&
+      udp_checksum(src_ip, s_ip, u, udp_len) != 0) {
+    return;
+  }
   const size_t len = udp_len - UDP_HDR;
   if (len > init::NET_DATAGRAM_MAX) return;
 
@@ -1792,7 +1825,7 @@ void handle_frame(const uint8_t* f, size_t n, uint32_t pkt_flags) {
   if (ip[9] == IPPROTO_ICMP && ip_len > ihl && ip[ihl] == ICMP_ECHO_REQUEST) {
     echo_reply(f, ip, ihl, ip_len);
   } else if (ip[9] == IPPROTO_UDP) {
-    deliver_udp(src_ip, ip + ihl, ip_len - ihl);
+    deliver_udp(src_ip, ip + ihl, ip_len - ihl, pkt_flags);
   } else if (ip[9] == IPPROTO_TCP) {
     deliver_tcp(src_ip, f + 6, ip + ihl, ip_len - ihl, pkt_flags);
   }
@@ -1839,6 +1872,13 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(
   const Capability* t = rw_table();
   const uint64_t me = self_tid();
   bool released = false;
+  for (size_t i = 0; i < TX_POOL_SLOTS; ++i) {
+    uint64_t expected = me != 0 ? me : 1;
+    if (__atomic_compare_exchange_n(&s_tx_pool[i].owner_tid, &expected, uint64_t{0},
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      released = true;
+    }
+  }
   for (size_t i = 0; i < HELD_MAX; ++i) {
     if (__atomic_load_n(&s_held[i].tid, __ATOMIC_ACQUIRE) != me) continue;
     if (s_held[i].quota_lock != nullptr) {
@@ -1853,8 +1893,10 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(
     }
     Socket* sr = s_held[i].sock_ref;
     Handle* hr = s_held[i].handle_ref;
+    const bool owns_ring = s_held[i].owns_ring_busy != 0;
     s_held[i].sock_ref = nullptr;
     s_held[i].handle_ref = nullptr;
+    s_held[i].owns_ring_busy = 0;
     __atomic_store_n(&s_held[i].tid, uint64_t{0}, __ATOMIC_RELEASE);
     if ((__atomic_load_n(&s_lock, __ATOMIC_SEQ_CST) & ~init::LOCK_WAITERS) == me) {
       unlock(t[SLOT_SYS_COMP_INVOKE], s_lock_wake, &s_lock);
@@ -1863,7 +1905,7 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(
     if (hr != nullptr) {
       LockScope locked;
       if (locked.taken) {
-        hr->ring_busy = 0;
+        if (owns_ring) hr->ring_busy = 0;
         if (hr->refs > 0) hr->refs -= 1;
         if (hr->refs == 0 && hr->is_open == 0 && hr->embedded == 0) destroy_handle_now(hr);
       }
@@ -1917,6 +1959,7 @@ extern "C" Capability net_quota_entry(Capability parent_cap, Capability spec_cap
 
   {
     QuotaLockScope ql(pq);
+    if (!ql.taken) return init::status_cap(init::NET_BUSY);
     if (tx > avail_tx_locked(pq) || rx > avail_rx_locked(pq) ||
         socks > avail_sockets_locked(pq)) {
       return init::status_cap(init::NET_QUOTA);
@@ -2028,6 +2071,7 @@ extern "C" int64_t net_stat_entry(Capability cap, Capability out_cap) {
     if (h->kind == init::NET_KIND_QUOTA) {
       QuotaNode* q = h->quota;
       QuotaLockScope ql(q);
+      if (!ql.taken) return init::NET_BUSY;
       info.tx_limit = q->tx_limit;
       info.tx_used = q->tx_used;
       info.rx_limit = q->rx_limit;
@@ -2073,6 +2117,7 @@ extern "C" Capability net_open_entry(Capability reach_cap, Capability payer_cap,
   }
   {
     QuotaLockScope ql(qh->quota);
+    if (!ql.taken) return init::status_cap(init::NET_BUSY);
     if (avail_sockets_locked(qh->quota) == 0) return init::status_cap(init::NET_QUOTA);
   }
 
@@ -2220,10 +2265,13 @@ extern "C" int64_t net_recvfrom_entry(Capability sock_cap, Capability buf,
   }
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) {
-    hs->sock_ref = s;
-    hs->handle_ref = sh;
+  if (hs == nullptr) {
+    release_handle_ref(sh);
+    release_socket_ref(s);
+    return init::NET_BUSY;
   }
+  hs->sock_ref = s;
+  hs->handle_ref = sh;
   Datagram got;
   int64_t res = init::NET_TIMED_OUT;
 
@@ -2249,7 +2297,8 @@ extern "C" int64_t net_recvfrom_entry(Capability sock_cap, Capability buf,
           break;
         }
         s->rx_waiter_tid = self_tid();
-        const int64_t wst = sleep_unlocked_word(&s->lock, hs, slice);
+        const int64_t wst = sleep_unlocked_word(sl, slice);
+        if (!sl.taken) { res = init::NET_BUSY; break; }
         if (s->rx_waiter_tid == self_tid()) s->rx_waiter_tid = 0;
         if (wst == init::SCHED_KILLED) { res = init::NET_KILLED; break; }
         if (wst == init::SCHED_INVALID_THREAD) { res = init::NET_TIMED_OUT; break; }
@@ -2360,7 +2409,15 @@ extern "C" Capability net_connect_entry(Capability reach_cap, Capability payer_c
   }
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) hs->sock_ref = s;
+  if (hs == nullptr) {
+    {
+      LockScope locked;
+      if (locked.taken && s->closed == 0) close_with_children(&s->primary);
+    }
+    release_socket_ref(s);
+    return init::status_cap(init::NET_BUSY);
+  }
+  hs->sock_ref = s;
   int64_t why = init::NET_OK;
 
   {
@@ -2375,11 +2432,14 @@ extern "C" Capability net_connect_entry(Capability reach_cap, Capability payer_c
         const uint64_t slice = wait_slice(TCP_CONNECT_TIMEOUT_US, start);
         if (slice == 0) break;
         s->tx_waiter_tid = self_tid();
-        const int64_t wst = sleep_unlocked_word(&s->lock, hs, slice);
+        const int64_t wst = sleep_unlocked_word(sl, slice);
+        if (!sl.taken) { why = init::NET_BUSY; break; }
         if (s->tx_waiter_tid == self_tid()) s->tx_waiter_tid = 0;
         if (wst == init::SCHED_KILLED || wst == init::SCHED_INVALID_THREAD) break;
       }
-      if (s->closed != 0) why = init::NET_INVALID;
+      if (!sl.taken) {
+        why = init::NET_BUSY;
+      } else if (s->closed != 0) why = init::NET_INVALID;
       else if (s->state != TCP_ESTABLISHED) {
         why = s->state == TCP_RESET ? init::NET_RESET : init::NET_TIMED_OUT;
       }
@@ -2421,6 +2481,7 @@ extern "C" Capability net_listen_entry(Capability reach_cap, Capability payer_ca
   }
   {
     QuotaLockScope ql(qh->quota);
+    if (!ql.taken) return init::status_cap(init::NET_BUSY);
     if (avail_sockets_locked(qh->quota) == 0) return init::status_cap(init::NET_QUOTA);
   }
   if (socket_on_port(lport) != nullptr) return init::status_cap(init::NET_PORT_IN_USE);
@@ -2472,10 +2533,13 @@ extern "C" Capability net_accept_entry(Capability listener_cap, Capability payer
   }
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) {
-    hs->sock_ref = l;
-    hs->handle_ref = lh_ref;
+  if (hs == nullptr) {
+    release_handle_ref(lh_ref);
+    release_socket_ref(l);
+    return init::status_cap(init::NET_BUSY);
   }
+  hs->sock_ref = l;
+  hs->handle_ref = lh_ref;
   int64_t why = init::NET_TIMED_OUT;
 
   {
@@ -2508,7 +2572,8 @@ extern "C" Capability net_accept_entry(Capability listener_cap, Capability payer
           break;
         }
         l->rx_waiter_tid = self_tid();
-        const int64_t wst = sleep_unlocked_word(&l->lock, hs, slice);
+        const int64_t wst = sleep_unlocked_word(sl, slice);
+        if (!sl.taken) { why = init::NET_BUSY; break; }
         if (l->rx_waiter_tid == self_tid()) l->rx_waiter_tid = 0;
         if (wst == init::SCHED_KILLED) { why = init::NET_KILLED; break; }
         if (wst == init::SCHED_INVALID_THREAD) { why = init::NET_TIMED_OUT; break; }
@@ -2623,10 +2688,13 @@ extern "C" int64_t net_send_entry(Capability sock_cap, Capability buf, uint64_t 
   int64_t err = init::NET_OK;
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) {
-    hs->sock_ref = s;
-    hs->handle_ref = sh;
+  if (hs == nullptr) {
+    release_handle_ref(sh);
+    release_socket_ref(s);
+    return init::NET_BUSY;
   }
+  hs->sock_ref = s;
+  hs->handle_ref = sh;
 
   {
     SockLockScope sl(&s->lock, hs);
@@ -2648,13 +2716,15 @@ extern "C" int64_t net_send_entry(Capability sock_cap, Capability buf, uint64_t 
           const uint64_t slice = wait_slice(TCP_SEND_TIMEOUT_US, start);
           if (slice == 0) { err = init::NET_TIMED_OUT; break; }
           s->tx_waiter_tid = self_tid();
-          const int64_t wst = sleep_unlocked_word(&s->lock, hs, slice);
+          const int64_t wst = sleep_unlocked_word(sl, slice);
+          if (!sl.taken) { err = init::NET_BUSY; break; }
           if (s->tx_waiter_tid == self_tid()) s->tx_waiter_tid = 0;
           if (wst == init::SCHED_KILLED) { err = init::NET_KILLED; break; }
           continue;
         }
         uint64_t take = len - done;
         if (take > space) take = space;
+        const uint32_t prev_tx_len = s->tx_len;
         const uint32_t mask = init::NET_TCP_TX_RING - 1;
         const uint32_t pos = (s->tx_head + s->tx_len) & mask;
         const size_t first = init::NET_TCP_TX_RING - pos;
@@ -2669,9 +2739,10 @@ extern "C" int64_t net_send_entry(Capability sock_cap, Capability buf, uint64_t 
         const int64_t fst = tcp_flush(s);
         if (fst == init::NET_QUOTA) {
           const uint32_t in_flight = s->snd_nxt - s->snd_una;
-          const uint32_t unsent = s->tx_len - in_flight;
-          s->tx_len = in_flight;
-          done = done >= unsent ? done - unsent : 0;
+          const uint32_t keep = prev_tx_len > in_flight ? prev_tx_len : in_flight;
+          const uint32_t dropped = s->tx_len > keep ? s->tx_len - keep : 0;
+          s->tx_len = keep;
+          done = done >= dropped ? done - dropped : 0;
           err = init::NET_QUOTA;
           break;
         }
@@ -2723,10 +2794,13 @@ extern "C" int64_t net_recv_entry(Capability sock_cap, Capability buf,
   }
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) {
-    hs->sock_ref = s;
-    hs->handle_ref = sh;
+  if (hs == nullptr) {
+    release_handle_ref(sh);
+    release_socket_ref(s);
+    return init::NET_BUSY;
   }
+  hs->sock_ref = s;
+  hs->handle_ref = sh;
   int64_t res = init::NET_TIMED_OUT;
 
   {
@@ -2757,7 +2831,8 @@ extern "C" int64_t net_recv_entry(Capability sock_cap, Capability buf,
           break;
         }
         s->rx_waiter_tid = self_tid();
-        const int64_t wst = sleep_unlocked_word(&s->lock, hs, slice);
+        const int64_t wst = sleep_unlocked_word(sl, slice);
+        if (!sl.taken) { res = init::NET_BUSY; break; }
         if (s->rx_waiter_tid == self_tid()) s->rx_waiter_tid = 0;
         if (wst == init::SCHED_KILLED) { res = init::NET_KILLED; break; }
         if (wst == init::SCHED_INVALID_THREAD) { res = init::NET_TIMED_OUT; break; }
@@ -2831,10 +2906,21 @@ extern "C" int64_t net_ring_sync_entry(Capability sock_cap, uint64_t timeout_us)
   }
 
   HeldSlot* hs = held_acquire();
-  if (hs != nullptr) {
-    hs->sock_ref = s;
-    hs->handle_ref = sh;
+  if (hs == nullptr) {
+    {
+      LockScope locked;
+      if (locked.taken) {
+        sh->ring_busy = 0;
+        if (sh->refs > 0) sh->refs -= 1;
+        if (sh->refs == 0 && sh->is_open == 0 && sh->embedded == 0) destroy_handle_now(sh);
+      }
+    }
+    release_socket_ref(s);
+    return init::NET_BUSY;
   }
+  hs->sock_ref = s;
+  hs->handle_ref = sh;
+  hs->owns_ring_busy = 1;
 
   int64_t total_done = 0;
   int64_t err = init::NET_OK;
@@ -2881,12 +2967,15 @@ extern "C" int64_t net_ring_sync_entry(Capability sock_cap, uint64_t timeout_us)
             const int64_t sent = udp_send_payload(s, local, len, ip, port);
             sst = sent >= 0 ? init::NET_OK : sent;
           } else {
-            uint8_t dst_mac[6];
-            sst = resolve(ip, dst_mac);
-            if (sst == init::NET_OK) {
-              if (!try_charge_tx(s->payer, len + init::NET_UDP_OVERHEAD)) {
-                sst = init::NET_QUOTA;
-              } else {
+            if (!try_charge_tx(s->payer, len + init::NET_UDP_OVERHEAD)) {
+              sst = init::NET_QUOTA;
+            } else {
+              uint8_t dst_mac[6];
+              sst = resolve(ip, dst_mac);
+              if (sst == init::NET_OK && !handle_alive(s, sh)) {
+                sst = init::NET_INVALID;
+              }
+              if (sst == init::NET_OK) {
                 if (bcount == TX_BATCH_MAX) flush_udp_batch();
                 uint8_t* f = ts.p->buf + boff;
                 eth_header(f, dst_mac, ETH_P_IP);
@@ -2915,6 +3004,7 @@ extern "C" int64_t net_ring_sync_entry(Capability sock_cap, uint64_t timeout_us)
       if (!sl.taken) {
         err = init::NET_BUSY;
       } else {
+        const uint32_t prev_tx_len = s->tx_len;
         for (uint32_t i = 0; i < pending_tx; ++i) {
           if (s->closed != 0 || sh->is_open == 0) { err = init::NET_INVALID; break; }
           init::NetRingSlot& slot = ring->tx[tx_cons & (init::NET_RING_SLOTS - 1)];
@@ -2950,10 +3040,11 @@ extern "C" int64_t net_ring_sync_entry(Capability sock_cap, uint64_t timeout_us)
         }
         const int64_t fst = tcp_flush(s);
         if (fst == init::NET_QUOTA && total_done > 0) {
-          // Reflect quota exhaustion on the last slot if unsent bytes had to be dropped.
+          // Only drop bytes newly queued in this sync call; preserve earlier buffered data.
           const uint32_t in_flight = s->snd_nxt - s->snd_una;
-          if (s->tx_len > in_flight) {
-            s->tx_len = in_flight;
+          const uint32_t keep = prev_tx_len > in_flight ? prev_tx_len : in_flight;
+          if (s->tx_len > keep) {
+            s->tx_len = keep;
             init::NetRingSlot& last = ring->tx[(tx_cons - 1) & (init::NET_RING_SLOTS - 1)];
             __atomic_store_n(&last.status, static_cast<int32_t>(init::NET_QUOTA),
                              __ATOMIC_RELEASE);
@@ -3017,7 +3108,8 @@ extern "C" int64_t net_ring_sync_entry(Capability sock_cap, uint64_t timeout_us)
         const uint64_t slice = wait_slice(timeout_us, start);
         if (slice == 0) break;
         s->rx_waiter_tid = self_tid();
-        const int64_t wst = sleep_unlocked_word(&s->lock, hs, slice);
+        const int64_t wst = sleep_unlocked_word(sl, slice);
+        if (!sl.taken) { err = init::NET_BUSY; break; }
         if (s->rx_waiter_tid == self_tid()) s->rx_waiter_tid = 0;
         if (wst == init::SCHED_KILLED) { err = init::NET_KILLED; break; }
         if (wst == init::SCHED_INVALID_THREAD) break;
@@ -3057,8 +3149,15 @@ extern "C" uint64_t net_rx_entry(Capability) {
                                       descs_cap, data_cap,
                                       uint64_t{init::NIC_BATCH_MAX}, RX_WAIT_US);
     if (n > 0) {
-      for (int64_t i = 0; i < n; ++i) {
+      const size_t count = static_cast<size_t>(n) > init::NIC_BATCH_MAX
+                               ? init::NIC_BATCH_MAX
+                               : static_cast<size_t>(n);
+      for (size_t i = 0; i < count; ++i) {
         const init::NicPktDesc& d = s_rx_descs[q][i];
+        if (d.offset > sizeof(s_rx_buf[q]) ||
+            d.len > sizeof(s_rx_buf[q]) - d.offset) {
+          continue;
+        }
         handle_frame(s_rx_buf[q] + d.offset, d.len, d.flags);
       }
     }
