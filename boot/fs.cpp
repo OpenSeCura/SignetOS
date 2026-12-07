@@ -335,12 +335,19 @@ void set_block_used(uint64_t block, bool used) {
 }
 
 uint32_t alloc_block() {
-  while (block_in_use(s_next_block)) {
+  if (s_free_blocks == 0 || s_total_blocks <= DATA_START) return 0;
+  const uint64_t span = s_total_blocks - DATA_START;
+  for (uint64_t tried = 0; tried < span; ++tried) {
+    if (!block_in_use(s_next_block)) {
+      const uint32_t chosen = static_cast<uint32_t>(s_next_block);
+      set_block_used(chosen, true);
+      s_free_blocks -= 1;
+      s_next_block = s_next_block + 1 < s_total_blocks ? s_next_block + 1 : DATA_START;
+      return chosen;
+    }
     s_next_block = s_next_block + 1 < s_total_blocks ? s_next_block + 1 : DATA_START;
   }
-  set_block_used(s_next_block, true);
-  s_free_blocks -= 1;
-  return static_cast<uint32_t>(s_next_block);
+  return 0;
 }
 
 void free_block(uint32_t block) {
@@ -458,7 +465,9 @@ int64_t tree_append(uint32_t* root, uint32_t* count, uint32_t block) {
   if (levels(index + 1) > depth) {
     TRY(flush_list(depth));
     const uint32_t old_root = *root;
-    *root = alloc_block();
+    const uint32_t fresh = alloc_block();
+    if (fresh == 0) return init::FS_DISK_FULL;
+    *root = fresh;
     TRY(start_list(depth, *root));
     s_list[depth][0] = old_root;
     depth += 1;
@@ -469,7 +478,9 @@ int64_t tree_append(uint32_t* root, uint32_t* count, uint32_t block) {
     uint32_t& slot = s_list[level][slot_at(index, level)];
     if (starts_list(index, level - 1)) {
       TRY(flush_list(level - 1));
-      slot = alloc_block();
+      const uint32_t fresh = alloc_block();
+      if (fresh == 0) return init::FS_DISK_FULL;
+      slot = fresh;
       s_list_changed[level] = true;
       TRY(start_list(level - 1, slot));
     }
@@ -615,6 +626,7 @@ struct RecordTable {
     buf_block = NO_ENTRY;
     zero_bytes(buf, BLOCK);
     const uint32_t block = alloc_block();
+    if (block == 0) return init::FS_DISK_FULL;
     if (const int64_t st = write_block(block, buf); st != init::FS_OK) {
       free_block(block);
       return st;
@@ -836,13 +848,17 @@ int64_t store_name(Name* name, const Text& text) {
     if (status == init::FS_OK && is_long) {
       zero_bytes(s_name_buf + n, BLOCK - n);
       const uint32_t block = alloc_block();
-      status = write_block(block, s_name_buf);
-      if (status == init::FS_OK) {
-        const uint32_t prev = count;
-        status = tree_append(&tree, &count, block);
-        if (status != init::FS_OK && count == prev) free_block(block);
+      if (block == 0) {
+        status = init::FS_DISK_FULL;
       } else {
-        free_block(block);
+        status = write_block(block, s_name_buf);
+        if (status == init::FS_OK) {
+          const uint32_t prev = count;
+          status = tree_append(&tree, &count, block);
+          if (status != init::FS_OK && count == prev) free_block(block);
+        } else {
+          free_block(block);
+        }
       }
     }
   }
@@ -1307,6 +1323,10 @@ int64_t grow_file(uint32_t index, Entry* file, uint32_t blocks,
   int64_t status = init::FS_OK;
   while (status == init::FS_OK && file->block_count < blocks) {
     const uint32_t block = alloc_block();
+    if (block == 0) {
+      status = init::FS_DISK_FULL;
+      break;
+    }
     status = write_block(block, s_block_buf);
     if (status != init::FS_OK) {
       free_block(block);
@@ -1916,6 +1936,10 @@ int64_t create_handle(Capability dir_cap, Capability path_cap,
   uint32_t created = NO_ENTRY;
   TRY(new_entry((flags & init::FS_CREATE_DIR) != 0 ? DIR : 0, NO_ENTRY,
                 quota_of(payer), &created));
+  if (name_blks > s_free_blocks) {
+    free_entry(created);
+    return init::FS_DISK_FULL;
+  }
   TRY(charge(quota_of(payer), cost));
   if (dir_cap != nullptr) {
     if (const int64_t st =
@@ -1969,6 +1993,10 @@ int64_t make_quota(Capability parent_cap, Capability name_cap, uint64_t limit,
 
   QuotaId quota = NO_QUOTA;
   TRY(new_quota(temporary ? from : NO_QUOTA, limit, &quota));
+  if (name_blks > s_free_blocks) {
+    free_quota(quota);
+    return init::FS_DISK_FULL;
+  }
   TRY(charge(from, cost));
   if (!temporary) {
     if (const int64_t st =
@@ -2370,6 +2398,10 @@ extern "C" int64_t fs_link_entry(Capability dir_cap, Capability path_cap,
 
   uint32_t link = NO_ENTRY;
   TRY(new_entry(LINK, NO_ENTRY, quota_of(payer), &link));
+  if (name_blks > s_free_blocks) {
+    free_entry(link);
+    return init::FS_DISK_FULL;
+  }
   Entry e;
   TRY(s_entries.get(link, &e));
   e.target.entry = target->index;
