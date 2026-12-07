@@ -47,9 +47,17 @@ constexpr size_t SLOT_ENTRY_BASE =
     compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT;
 
 constexpr uint64_t DEFAULT_TIMEOUT_US = 5'000'000;
+constexpr uint64_t MAX_TIMEOUT_US = 30'000'000;
+constexpr uint64_t DEFAULT_TICKS_PER_US = 10;
 constexpr size_t TX_HDR_MAX = 1024;
 constexpr size_t RX_HDR_MAX = 4096;
 constexpr size_t IO_POOL_SLOTS = 4;
+
+inline uint64_t now_us() {
+  uint64_t t = 0;
+  __asm__ volatile("csrr %0, time" : "=r"(t));
+  return t / DEFAULT_TICKS_PER_US;
+}
 
 struct alignas(16) Endpoint {
   Capability page;
@@ -85,6 +93,7 @@ static_assert(sizeof(EndpointPage) <= vm::PAGE_SIZE);
 struct alignas(16) IoSlot {
   uint64_t owner_tid;
   Endpoint* ep_ref;
+  Capability active_sock;
   Capability net_reach;
   Capability net_quota;
   Capability mem_quota;
@@ -387,14 +396,15 @@ Endpoint* close_tree_locked(Endpoint* root) {
     secure_zero(cur->cred_header, sizeof(cur->cred_header));
     if (cur->owns_net_reach != 0 && capability_is_valid(cur->net_reach)) {
       cur->owns_net_reach = 0;
-      cur->refcount += 1;  // pin until caller closes `cur->net_reach` outside s_lock
+      // Transfer the open ref to `pending_reaches` until caller closes
+      // `cur->net_reach` outside s_lock.
       cur->next_sibling = pending_reaches;
       pending_reaches = cur;
       return;
     }
     cur->owns_net_reach = 0;
     cur->net_reach = nullptr;
-    if (cur->refcount == 0) {
+    if (__atomic_sub_fetch(&cur->refcount, uint32_t{1}, __ATOMIC_ACQ_REL) == 0) {
       destroy_endpoint_now(cur);
     }
   });
@@ -403,10 +413,7 @@ Endpoint* close_tree_locked(Endpoint* root) {
 
 void release_ep_ref(Endpoint* ep) {
   if (ep == nullptr) return;
-  LockScope locked;
-  if (!locked.taken) return;
-  if (ep->refcount > 0) ep->refcount -= 1;
-  if (ep->refcount == 0 && ep->is_open == 0) {
+  if (__atomic_sub_fetch(&ep->refcount, uint32_t{1}, __ATOMIC_ACQ_REL) == 0) {
     destroy_endpoint_now(ep);
   }
 }
@@ -426,6 +433,7 @@ IoSlot* acquire_io_slot() {
 void release_io_slot(IoSlot* slot) {
   if (slot == nullptr) return;
   slot->ep_ref = nullptr;
+  slot->active_sock = nullptr;
   slot->net_reach = nullptr;
   slot->net_quota = nullptr;
   slot->mem_quota = nullptr;
@@ -511,27 +519,24 @@ bool parse_response_headers(const uint8_t* buf, size_t hdr_end,
       if (len >= 15 && ieq_n(s + line_start, "content-length:", 15)) {
         size_t p = line_start + 15;
         while (p < line_end && (s[p] == ' ' || s[p] == '\t')) ++p;
-        if (p < line_end && s[p] >= '0' && s[p] <= '9') {
-          uint64_t v = 0;
-          bool ok = true;
-          while (p < line_end && s[p] >= '0' && s[p] <= '9') {
-            v = v * 10 + static_cast<uint64_t>(s[p] - '0');
-            if (v > 1ULL << 30) {
-              ok = false;
-              break;
-            }
-            ++p;
-          }
-          while (p < line_end && (s[p] == ' ' || s[p] == '\t')) ++p;
-          if (ok && p == line_end) {
-            *has_cl = true;
-            *content_length = v;
-          }
+        if (p >= line_end || s[p] < '0' || s[p] > '9') return false;
+        uint64_t v = 0;
+        while (p < line_end && s[p] >= '0' && s[p] <= '9') {
+          v = v * 10 + static_cast<uint64_t>(s[p] - '0');
+          if (v > 1ULL << 30) return false;
+          ++p;
         }
+        while (p < line_end && (s[p] == ' ' || s[p] == '\t')) ++p;
+        if (p != line_end) return false;
+        if (*has_cl && *content_length != v) return false;
+        *has_cl = true;
+        *content_length = v;
       } else if (len >= 18 && ieq_n(s + line_start, "transfer-encoding:", 18)) {
         size_t p = line_start + 18;
-        while (p < line_end && (s[p] == ' ' || s[p] == '\t')) ++p;
-        if (line_end >= p + 7 && ieq_n(s + line_end - 7, "chunked", 7)) {
+        size_t end = line_end;
+        while (p < end && (s[p] == ' ' || s[p] == '\t')) ++p;
+        while (end > p && (s[end - 1] == ' ' || s[end - 1] == '\t')) --end;
+        if (end >= p + 7 && ieq_n(s + end - 7, "chunked", 7)) {
           *chunked = true;
         }
       }
@@ -680,6 +685,7 @@ extern "C" Capability http_endpoint_entry(Capability net_reach,
   ep->net_reach = derived_reach;
   ep->net_quota = net_quota;
   ep->is_open = 1;
+  ep->refcount = 1;
   ep->owns_net_reach = 1;
   ep->ip = spec.ip;
   ep->port = spec.port;
@@ -777,9 +783,10 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
           copy_bytes(child->cred_header, parent->cred_header,
                      sizeof(child->cred_header));
         }
-        // Pin refcount while sealing outside s_lock so a concurrent
-        // http.close(parent) cannot free `child` before `seal_endpoint` finishes.
-        child->refcount = 1;
+        // 1 open ref + 1 sealing pin while sealing outside s_lock so a
+        // concurrent http.close(parent) cannot free `child` before
+        // `seal_endpoint` finishes.
+        child->refcount = 2;
         attach_endpoint(child, parent);
       }
     }
@@ -795,19 +802,18 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
   {
     LockScope locked;
     if (locked.taken) {
-      if (child->refcount > 0) child->refcount -= 1;
       if (!capability_is_valid(handle) && child->is_open != 0) {
         detach_endpoint(child);
         child->is_open = 0;
         child->has_cred = 0;
         secure_zero(child->cred_header, sizeof(child->cred_header));
+        // Drop the open ref; our sealing pin keeps `child` alive below.
+        __atomic_sub_fetch(&child->refcount, uint32_t{1}, __ATOMIC_ACQ_REL);
       }
       still_open = (child->is_open != 0);
-      if (!still_open && child->refcount == 0) {
-        destroy_endpoint_now(child);
-      }
     }
   }
+  release_ep_ref(child);
   if (!capability_is_valid(handle)) {
     return init::status_cap(init::HTTP_NO_MEMORY);
   }
@@ -887,13 +893,18 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
     return init::HTTP_BAD_REQUEST;
   }
   if (!safe_path(req.path, sizeof(req.path), true)) {
+    bool valid_ep = false;
     {
       LockScope locked;
       if (locked.taken) {
         Endpoint* ep = unseal_endpoint(ep_cap);
-        if (ep != nullptr && ep->is_open != 0) ep->requests_denied += 1;
+        if (ep != nullptr && ep->is_open != 0) {
+          ep->requests_denied += 1;
+          valid_ep = true;
+        }
       }
     }
+    if (!valid_ep) return init::HTTP_INVALID;
     log_blocked(mstr, req.path, sizeof(req.path), "invalid path or traversal");
     return init::HTTP_PATH;
   }
@@ -943,7 +954,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
         err = init::HTTP_TOO_LARGE;
         deny_reason = "request body exceeds endpoint limit";
       } else {
-        ep->refcount += 1;
+        __atomic_fetch_add(&ep->refcount, uint32_t{1}, __ATOMIC_ACQ_REL);
         slot->ep_ref = ep;
         slot->net_reach = ep->net_reach;
         slot->net_quota = ep->net_quota;
@@ -1009,6 +1020,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
     release_io_slot(slot);
     return nerr == init::NET_INVALID ? init::HTTP_INVALID : init::HTTP_NET_ERROR;
   }
+  slot->active_sock = sock;
 
   // Send request.
   size_t sent = 0;
@@ -1029,22 +1041,31 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
   // Wipe TX buffer containing the credential header right after send.
   secure_zero(slot->tx, tx_len);
 
-  // Receive response.
-  const uint64_t timeout =
+  // Receive response with a capped total deadline across all recv calls.
+  uint64_t timeout =
       req.timeout_us > 0 ? uint64_t{req.timeout_us} : DEFAULT_TIMEOUT_US;
+  if (timeout > MAX_TIMEOUT_US) timeout = MAX_TIMEOUT_US;
+  const uint64_t rx_start = now_us();
   size_t rx_len = 0;
   size_t hdr_end = 0;
   uint32_t status_code = 0;
   bool has_cl = false;
   uint64_t content_length = 0;
   bool chunked = false;
+  bool saw_eof = false;
 
   while (io_err == init::HTTP_OK && rx_len < sizeof(slot->rx)) {
+    const uint64_t elapsed = now_us() - rx_start;
+    if (elapsed >= timeout) {
+      io_err = init::HTTP_NET_ERROR;
+      break;
+    }
+    const uint64_t remaining = timeout - elapsed;
     const size_t avail = sizeof(slot->rx) - rx_len;
     Capability chunk = capability_set_bounds(
         reinterpret_cast<Capability>(slot->rx + rx_len), avail);
     const int64_t n = invoke<int64_t>(s_invoke, s_net_recv, sock, chunk,
-                                      uint64_t{avail}, timeout);
+                                      uint64_t{avail}, remaining);
     if (n > 0) {
       rx_len += static_cast<size_t>(n);
       if (hdr_end == 0) {
@@ -1078,6 +1099,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
         if (has_cl && body_got >= content_length) break;
       }
     } else if (n == 0 || n == init::NET_NOT_CONNECTED) {
+      saw_eof = true;
       break;
     } else {
       io_err = n == init::NET_INVALID ? init::HTTP_INVALID : init::HTTP_NET_ERROR;
@@ -1085,6 +1107,7 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
     }
   }
 
+  slot->active_sock = nullptr;
   invoke<int64_t>(s_invoke, s_net_close, sock);
 
   if (io_err == init::HTTP_OK && hdr_end == 0) {
@@ -1099,8 +1122,14 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
       if (!decode_chunked_inplace(slot->rx + hdr_end, body_len, &body_len)) {
         io_err = init::HTTP_BAD_RESPONSE;
       }
-    } else if (has_cl && body_len > content_length) {
-      body_len = static_cast<size_t>(content_length);
+    } else if (has_cl) {
+      if (body_len < content_length) {
+        io_err = init::HTTP_BAD_RESPONSE;
+      } else if (body_len > content_length) {
+        body_len = static_cast<size_t>(content_length);
+      }
+    } else if (!saw_eof && rx_len == sizeof(slot->rx)) {
+      io_err = init::HTTP_TOO_LARGE;
     }
     if (io_err == init::HTTP_OK && body_len > slot->max_resp_bytes) {
       io_err = init::HTTP_TOO_LARGE;
@@ -1120,18 +1149,15 @@ extern "C" int64_t http_request_entry(Capability ep_cap, Capability req_cap,
     }
   }
 
+  slot->ep_ref = nullptr;
   {
     LockScope locked;
     if (locked.taken) {
       if (io_err == init::HTTP_OK) ep->requests_ok += 1;
       else if (io_err == init::HTTP_TOO_LARGE) ep->requests_denied += 1;
-      slot->ep_ref = nullptr;
-      if (ep->refcount > 0) ep->refcount -= 1;
-      if (ep->refcount == 0 && ep->is_open == 0) {
-        destroy_endpoint_now(ep);
-      }
     }
   }
+  release_ep_ref(ep);
   release_io_slot(slot);
   return io_err;
 }
@@ -1155,7 +1181,11 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(::signetos::fault::ErrorState*)
   for (size_t i = 0; i < IO_POOL_SLOTS; ++i) {
     if (__atomic_load_n(&s_io_pool[i].owner_tid, __ATOMIC_ACQUIRE) == me) {
       Endpoint* ep = s_io_pool[i].ep_ref;
+      Capability sock = s_io_pool[i].active_sock;
       release_io_slot(&s_io_pool[i]);
+      if (capability_is_valid(sock)) {
+        invoke<int64_t>(s_invoke, s_net_close, sock);
+      }
       release_ep_ref(ep);
     }
   }
