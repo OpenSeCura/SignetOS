@@ -1268,74 +1268,85 @@ void update_rtt(Socket* s, uint64_t sample_us) {
 
 void tcp_timers() {
   const uint64_t now = now_us();
-  size_t count = 0;
-  {
-    LockScope locked;
-    if (!locked.taken) return;
-    for (Socket* s = s_sockets; s != nullptr && count < 256; s = s->next_sock) {
-      if (s->proto == init::NET_PROTO_TCP && s->closed == 0) {
+  size_t skip = 0;
+  for (size_t batch = 0; batch < 16; ++batch) {
+    size_t count = 0;
+    bool more = false;
+    {
+      LockScope locked;
+      if (!locked.taken) return;
+      size_t seen = 0;
+      for (Socket* s = s_sockets; s != nullptr; s = s->next_sock) {
+        if (s->proto != init::NET_PROTO_TCP || s->closed != 0) continue;
+        if (seen++ < skip) continue;
+        if (count == 256) {
+          more = true;
+          break;
+        }
         s->refcount += 1;
         s_timer_list[count++] = s;
       }
     }
-  }
-  for (size_t i = 0; i < count; ++i) {
-    Socket* s = s_timer_list[i];
-    {
-      SockLockScope sl(&s->lock);
-      if (sl.taken && s->closed == 0) {
-        if (s->state == TCP_LISTEN) {
-          for (PendingConn& pc : s->buf.listen->backlog) {
-            if (pc.state != 1 || now - pc.sent_at < TCP_INIT_RTO_US) continue;
-            if (pc.retries >= TCP_MAX_RETRIES) {
-              pc.state = 0;
-              if (s->backlog_count > 0) s->backlog_count -= 1;
-              continue;
+    skip += count;
+    for (size_t i = 0; i < count; ++i) {
+      Socket* s = s_timer_list[i];
+      {
+        SockLockScope sl(&s->lock);
+        if (sl.taken && s->closed == 0) {
+          if (s->state == TCP_LISTEN) {
+            for (PendingConn& pc : s->buf.listen->backlog) {
+              if (pc.state != 1 || now - pc.sent_at < TCP_INIT_RTO_US) continue;
+              if (pc.retries >= TCP_MAX_RETRIES) {
+                pc.state = 0;
+                if (s->backlog_count > 0) s->backlog_count -= 1;
+                continue;
+              }
+              pc.retries += 1;
+              pc.sent_at = now;
+              alignas(16) uint8_t f[ETH_HDR + IP_HDR + TCP_HDR + 4];
+              uint32_t pflags = 0;
+              const size_t flen = build_tcp_frame(
+                  f, pc.remote_mac, pc.remote_ip, s->local_port, pc.remote_port,
+                  pc.snd_una, pc.rcv_nxt, TCP_SYN | TCP_ACK,
+                  static_cast<uint16_t>(PENDING_EARLY_MAX), nullptr, 0, false, &pflags);
+              transmit_one(tx_queue_for(s->local_port), f, flen, pflags);
             }
-            pc.retries += 1;
-            pc.sent_at = now;
-            alignas(16) uint8_t f[ETH_HDR + IP_HDR + TCP_HDR + 4];
-            uint32_t pflags = 0;
-            const size_t flen = build_tcp_frame(
-                f, pc.remote_mac, pc.remote_ip, s->local_port, pc.remote_port,
-                pc.snd_una, pc.rcv_nxt, TCP_SYN | TCP_ACK,
-                static_cast<uint16_t>(init::NET_TCP_RX_RING), nullptr, 0, false, &pflags);
-            transmit_one(tx_queue_for(s->local_port), f, flen, pflags);
-          }
-        } else if (s->syn_unacked != 0 && now >= s->rto_deadline_us) {
-          if (s->retries >= TCP_MAX_RETRIES) {
-            s->state = TCP_RESET;
-            s->syn_unacked = 0;
-            wake(s->tx_waiter_tid);
-            wake(s->rx_waiter_tid);
-          } else {
-            s->retries += 1;
-            s->rto_us = s->rto_us * 2 < TCP_MAX_RTO_US ? s->rto_us * 2 : TCP_MAX_RTO_US;
-            s->rto_deadline_us = now + s->rto_us;
-            tcp_emit_ctrl(s, TCP_SYN, s->snd_una);
-          }
-        } else if ((s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) &&
-                   s->snd_nxt != s->snd_una && now >= s->rto_deadline_us) {
-          if (s->retries >= TCP_MAX_RETRIES) {
-            s->state = TCP_RESET;
-            wake(s->tx_waiter_tid);
-            wake(s->rx_waiter_tid);
-          } else {
-            s->retries += 1;
-            const uint32_t in_flight = s->snd_nxt - s->snd_una;
-            s->ssthresh = in_flight / 2;
-            if (s->ssthresh < 2 * init::NET_TCP_MSS) s->ssthresh = 2 * init::NET_TCP_MSS;
-            s->cwnd = init::NET_TCP_MSS;
-            s->rtt_active = 0;
-            s->rto_us = s->rto_us * 2 < TCP_MAX_RTO_US ? s->rto_us * 2 : TCP_MAX_RTO_US;
-            s->rto_deadline_us = now + s->rto_us;
-            const uint32_t len = in_flight > init::NET_TCP_MSS ? init::NET_TCP_MSS : in_flight;
-            tcp_emit_from_ring(s, 0, len);
+          } else if (s->syn_unacked != 0 && now >= s->rto_deadline_us) {
+            if (s->retries >= TCP_MAX_RETRIES) {
+              s->state = TCP_RESET;
+              s->syn_unacked = 0;
+              wake(s->tx_waiter_tid);
+              wake(s->rx_waiter_tid);
+            } else {
+              s->retries += 1;
+              s->rto_us = s->rto_us * 2 < TCP_MAX_RTO_US ? s->rto_us * 2 : TCP_MAX_RTO_US;
+              s->rto_deadline_us = now + s->rto_us;
+              tcp_emit_ctrl(s, TCP_SYN, s->snd_una);
+            }
+          } else if ((s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) &&
+                     s->snd_nxt != s->snd_una && now >= s->rto_deadline_us) {
+            if (s->retries >= TCP_MAX_RETRIES) {
+              s->state = TCP_RESET;
+              wake(s->tx_waiter_tid);
+              wake(s->rx_waiter_tid);
+            } else {
+              s->retries += 1;
+              const uint32_t in_flight = s->snd_nxt - s->snd_una;
+              s->ssthresh = in_flight / 2;
+              if (s->ssthresh < 2 * init::NET_TCP_MSS) s->ssthresh = 2 * init::NET_TCP_MSS;
+              s->cwnd = init::NET_TCP_MSS;
+              s->rtt_active = 0;
+              s->rto_us = s->rto_us * 2 < TCP_MAX_RTO_US ? s->rto_us * 2 : TCP_MAX_RTO_US;
+              s->rto_deadline_us = now + s->rto_us;
+              const uint32_t len = in_flight > init::NET_TCP_MSS ? init::NET_TCP_MSS : in_flight;
+              tcp_emit_from_ring(s, 0, len);
+            }
           }
         }
       }
+      release_socket_ref(s);
     }
-    release_socket_ref(s);
+    if (!more) break;
   }
 }
 
@@ -1530,8 +1541,16 @@ void handle_tcp_listener(Socket* s, const init::NetReach& reach, uint32_t src_ip
     if (pc.state == 0 || pc.remote_ip != src_ip || pc.remote_port != src_port) continue;
     __atomic_fetch_add(&s_segs_in, uint64_t{1}, __ATOMIC_RELAXED);
     if ((flags & TCP_RST) != 0) {
-      pc.state = 0;
-      if (s->backlog_count > 0) s->backlog_count -= 1;
+      const uint32_t w = PENDING_EARLY_MAX - pc.early_len;
+      const bool rst_ok = (pc.state == 1)
+                              ? (seq == pc.rcv_nxt)
+                              : (w == 0 ? seq == pc.rcv_nxt
+                                        : (seq_ge(seq, pc.rcv_nxt) &&
+                                           seq_lt(seq, pc.rcv_nxt + w)));
+      if (rst_ok) {
+        pc.state = 0;
+        if (s->backlog_count > 0) s->backlog_count -= 1;
+      }
       return;
     }
     if (pc.state == 1) {
@@ -1542,13 +1561,15 @@ void handle_tcp_listener(Socket* s, const init::NetReach& reach, uint32_t src_ip
       wake(s->rx_waiter_tid);
     }
     if (pc.state == 2 && (plen > 0 || (flags & TCP_FIN) != 0) && seq == pc.rcv_nxt) {
+      bool payload_ok = (plen == 0);
       if (plen > 0 && pc.early_len + plen <= PENDING_EARLY_MAX &&
           try_charge_rx(s->payer, plen + init::NET_TCP_OVERHEAD)) {
         copy_bytes(pc.early + pc.early_len, payload, plen);
         pc.early_len = static_cast<uint16_t>(pc.early_len + plen);
         pc.rcv_nxt += static_cast<uint32_t>(plen);
+        payload_ok = true;
       }
-      if ((flags & TCP_FIN) != 0) {
+      if (payload_ok && (flags & TCP_FIN) != 0) {
         pc.rcv_nxt += 1;
         pc.eof = 1;
       }
@@ -1614,10 +1635,20 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
 
     __atomic_fetch_add(&s_segs_in, uint64_t{1}, __ATOMIC_RELAXED);
     if ((flags & TCP_RST) != 0) {
-      s->state = TCP_RESET;
-      s->syn_unacked = 0;
-      wake(s->tx_waiter_tid);
-      wake(s->rx_waiter_tid);
+      bool rst_ok = false;
+      if (s->state == TCP_SYN_SENT) {
+        rst_ok = (flags & TCP_ACK) != 0 && ack == s->snd_nxt;
+      } else if (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) {
+        const uint32_t w = init::NET_TCP_RX_RING - s->rx_count;
+        rst_ok = (w == 0) ? (seq == s->rcv_nxt)
+                          : (seq_ge(seq, s->rcv_nxt) && seq_lt(seq, s->rcv_nxt + w));
+      }
+      if (rst_ok) {
+        s->state = TCP_RESET;
+        s->syn_unacked = 0;
+        wake(s->tx_waiter_tid);
+        wake(s->rx_waiter_tid);
+      }
       return;
     }
 
@@ -1641,8 +1672,10 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
     if (s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) return;
 
     if ((flags & TCP_ACK) != 0) {
-      s->snd_wnd = peer_win;
+      const uint32_t w = init::NET_TCP_RX_RING - s->rx_count;
+      const bool seq_in_win = seq_ge(seq, s->rcv_nxt) && seq_ge(s->rcv_nxt + w, seq);
       if (seq_gt(ack, s->snd_una) && seq_ge(s->snd_nxt, ack)) {
+        s->snd_wnd = peer_win;
         const uint32_t acked = ack - s->snd_una;
         s->snd_una = ack;
         s->tx_head = (s->tx_head + acked) & (init::NET_TCP_TX_RING - 1);
@@ -1666,19 +1699,23 @@ void deliver_tcp(uint32_t src_ip, const uint8_t* src_mac, const uint8_t* t,
         if (s->snd_una != s->snd_nxt) s->rto_deadline_us = now_us() + s->rto_us;
         tcp_flush(s);
         wake(s->tx_waiter_tid);
-      } else if (ack == s->snd_una && s->snd_nxt != s->snd_una && plen == 0) {
-        s->dup_acks += 1;
-        if (s->dup_acks == 3) {
-          const uint32_t in_flight = s->snd_nxt - s->snd_una;
-          s->ssthresh = in_flight / 2;
-          if (s->ssthresh < 2 * init::NET_TCP_MSS) s->ssthresh = 2 * init::NET_TCP_MSS;
-          s->cwnd = s->ssthresh;
-          s->rtt_active = 0;
-          const uint32_t len = in_flight > init::NET_TCP_MSS ? init::NET_TCP_MSS : in_flight;
-          tcp_emit_from_ring(s, 0, len);
+      } else if (ack == s->snd_una && seq_in_win) {
+        const uint16_t old_win = s->snd_wnd;
+        s->snd_wnd = peer_win;
+        if (peer_win == old_win && s->snd_nxt != s->snd_una && plen == 0) {
+          s->dup_acks += 1;
+          if (s->dup_acks == 3) {
+            const uint32_t in_flight = s->snd_nxt - s->snd_una;
+            s->ssthresh = in_flight / 2;
+            if (s->ssthresh < 2 * init::NET_TCP_MSS) s->ssthresh = 2 * init::NET_TCP_MSS;
+            s->cwnd = s->ssthresh;
+            s->rtt_active = 0;
+            const uint32_t len = in_flight > init::NET_TCP_MSS ? init::NET_TCP_MSS : in_flight;
+            tcp_emit_from_ring(s, 0, len);
+          }
+        } else if (s->tx_len > s->snd_nxt - s->snd_una && peer_win > 0) {
+          tcp_flush(s);
         }
-      } else if (s->tx_len > s->snd_nxt - s->snd_una && peer_win > 0) {
-        tcp_flush(s);
       }
     }
 
