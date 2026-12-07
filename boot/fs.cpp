@@ -232,29 +232,33 @@ void copy_bytes(void* dst, const void* src, size_t count) {
   for (; done < count; ++done) to[done] = from[done];
 }
 
-uint64_t bytes_left(Capability cap) {
-  const uint64_t base = capability_get_base(cap);
-  const uint64_t end = base + capability_get_length(cap);
-  const uint64_t addr = capability_get_address(cap);
-  return (addr < base || addr > end) ? 0 : end - addr;
-}
+uint64_t bytes_left(Capability cap) { return cap_room(cap); }
 
 bool buffer_ok(Capability buf, uint64_t perms_needed, uint64_t bytes) {
-  return capability_is_valid(buf) && !sealing::is_sealed(buf) &&
-         capability_has_perms(buf, perms_needed) && bytes_left(buf) >= bytes;
+  return cap_buffer_ok(buf, perms_needed, static_cast<size_t>(bytes));
 }
 
 uint32_t id_of(uint32_t x) { return x; }
 uint32_t id_of(QuotaId x) { return static_cast<uint32_t>(x); }
 
+bool s_lock_poisoned = false;
+
 struct LockScope {
   bool taken;
   LockScope() {
+    if (__atomic_load_n(&s_lock_poisoned, __ATOMIC_ACQUIRE)) {
+      taken = false;
+      return;
+    }
     const int64_t status = lock(s_gate_invoke, s_lock_wait, &s_lock);
     if (status == init::SCHED_OWNER_DEAD) {
-      out("[fs]       WARNING: previous lock holder died\n");
+      __atomic_store_n(&s_lock_poisoned, true, __ATOMIC_RELEASE);
+      unlock(s_gate_invoke, s_lock_wake, &s_lock);
+      out("[fs]       ERROR: previous lock holder died; refusing further calls\n");
+      taken = false;
+      return;
     }
-    taken = status == init::SCHED_OK || status == init::SCHED_OWNER_DEAD;
+    taken = status == init::SCHED_OK;
   }
   ~LockScope() {
     if (taken) unlock(s_gate_invoke, s_lock_wake, &s_lock);
@@ -1500,13 +1504,13 @@ bool handle_live(const Handle& h) {
 
 Handle* open_record(Capability cap, uint32_t* kind) {
   Capability seal = nullptr;
-  if (sealing::is_sealed_as(OType::FsFile, cap)) {
+  if (is_global_sealed(OType::FsFile, cap)) {
     *kind = KIND_FILE;
     seal = s_seal_file;
-  } else if (sealing::is_sealed_as(OType::FsDir, cap)) {
+  } else if (is_global_sealed(OType::FsDir, cap)) {
     *kind = KIND_DIR;
     seal = s_seal_dir;
-  } else if (sealing::is_sealed_as(OType::FsQuota, cap)) {
+  } else if (is_global_sealed(OType::FsQuota, cap)) {
     *kind = KIND_QUOTA;
     seal = s_seal_quota;
   } else {
@@ -1535,7 +1539,7 @@ int64_t check_handle(Capability cap, uint32_t kinds, uint32_t needed,
 Capability make_handle(Handle* parent, uint32_t kind, uint32_t index,
                        uint32_t rights, Capability memory_quota,
                        bool temporary = false) {
-  if (!sealing::is_sealed_as(OType::QuotaVm, memory_quota)) {
+  if (!is_global_sealed(OType::QuotaVm, memory_quota, perms::Load)) {
     return init::status_cap(init::FS_BAD_REQUEST);
   }
   uint32_t generation = 0;
@@ -1750,6 +1754,11 @@ int64_t mount(uint64_t sectors, uint32_t* formatted) {
     TRY(write_block(0, s_block_buf));
     *formatted = 1;
   }
+  if (header.total_blocks > MAX_COUNT || header.entry_tree > MAX_COUNT ||
+      header.entry_blocks > MAX_COUNT || header.quota_tree > MAX_COUNT ||
+      header.quota_blocks > MAX_COUNT) {
+    return init::FS_IO_ERROR;
+  }
   s_total_blocks = header.total_blocks;
   s_block_map = static_cast<uint8_t*>(alloc_vm((s_total_blocks + 7) / 8));
   if (s_block_map == nullptr) return init::FS_NO_MEMORY;
@@ -1757,6 +1766,16 @@ int64_t mount(uint64_t sectors, uint32_t* formatted) {
                   static_cast<uint32_t>(header.entry_blocks));
   s_quotas.reset(static_cast<uint32_t>(header.quota_tree),
                  static_cast<uint32_t>(header.quota_blocks));
+
+  // Verify entry and quota block trees are valid and non-overlapping BEFORE
+  // mutating ROOT_DIR / ROOT_QUOTA or handing over temporary quotas.
+  zero_bytes(s_block_map, (s_total_blocks + 7) / 8);
+  set_block_used(0, true);
+  s_free_blocks = s_total_blocks - DATA_START;
+  if (!tree_claim(s_entries.tree, s_entries.blocks) ||
+      !tree_claim(s_quotas.tree, s_quotas.blocks)) {
+    return init::FS_IO_ERROR;
+  }
 
   // Ensure `/` and root quota are initialized.
   Entry root_dir{};
@@ -1951,8 +1970,13 @@ int64_t create_handle(Capability dir_cap, Capability path_cap,
     }
   }
   const uint32_t kind = (flags & init::FS_CREATE_DIR) != 0 ? KIND_DIR : KIND_FILE;
+  // Temporary files (`dir_cap == nullptr`) do not inherit FS_LINK from their
+  // payer quota, preventing escalation via `fs.move` into a directory without
+  // FS_LINK.
   const uint32_t linkable =
-      opened_through->rights & found.parent_rights & init::FS_LINK;
+      dir_cap == nullptr
+          ? 0u
+          : (opened_through->rights & found.parent_rights & init::FS_LINK);
   *out = make_handle(opened_through, kind, created, init::FS_ALL | linkable,
                      memory_quota, dir_cap == nullptr);
   if (!capability_is_valid(*out)) {
@@ -2347,10 +2371,10 @@ extern "C" int64_t fs_stat_entry(Capability handle_cap, Capability stat_cap) {
   TRY(guard.status());
   Handle* h = nullptr;
   TRY(check_handle(handle_cap, KIND_ANY, 0, &h));
-  if (!buffer_ok(stat_cap, perms::Store, sizeof(init::FsStat))) {
+  auto* stat = open_struct<init::FsStat>(stat_cap, perms::Store);
+  if (stat == nullptr) {
     return init::FS_BAD_REQUEST;
   }
-  auto* stat = static_cast<init::FsStat*>(stat_cap);
   if (h->kind == KIND_QUOTA) {
     Quota q;
     TRY(s_quotas.get(h->index, &q));
@@ -2451,8 +2475,8 @@ extern "C" int64_t compartment_main(Capability arg, Capability arg1) {
 
   if (s_first_call_done && !s_second_call_done) {
     s_second_call_done = true;
-    if (!sealing::is_sealed_as(OType::EntryPoint, arg) ||
-        !sealing::is_sealed_as(OType::EntryPoint, arg1)) {
+    if (!is_global_sealed(OType::EntryPoint, arg) ||
+        !is_global_sealed(OType::EntryPoint, arg1)) {
       return init::FS_BAD_REQUEST;
     }
     s_lock_wait = arg;
@@ -2465,6 +2489,7 @@ extern "C" int64_t compartment_main(Capability arg, Capability arg1) {
       return init::FS_NOT_MOUNTED;
     }
     LockScope locked;
+    if (!locked.taken) return init::FS_BUSY;
     Quota root{};
     s_quotas.get(id_of(ROOT_QUOTA), &root);
     out_dec("[fs]       mounted: ", root.used / 1024, " KiB used of ");
@@ -2484,22 +2509,23 @@ extern "C" int64_t compartment_main(Capability arg, Capability arg1) {
   s_blk_read = rw[SLOT_BLK_READ];
   s_blk_write = rw[SLOT_BLK_WRITE];
 
-  const auto seal_and_unseal = perms::Seal | perms::Unseal;
   if (!sealing::is_sealed_as(OType::Compartment, s_self_comp) ||
-      !sealing::is_sealed_as(OType::QuotaVm, s_vm_quota) ||
-      !capability_has_perms(s_seal_file, seal_and_unseal) ||
-      !capability_has_perms(s_seal_dir, seal_and_unseal) ||
-      !capability_has_perms(s_seal_quota, seal_and_unseal)) {
+      !is_global_sealed(OType::QuotaVm, s_vm_quota, perms::Load) ||
+      !authority_ok(s_seal_file, OType::FsFile) ||
+      !authority_ok(s_seal_dir, OType::FsDir) ||
+      !authority_ok(s_seal_quota, OType::FsQuota)) {
     out("[fs]       missing seeds; file system disabled\n");
     return init::FS_BAD_REQUEST;
   }
-  if (!capability_is_valid(arg) || sealing::is_sealed(arg) ||
-      !capability_has_perms(arg, perms::Load | perms::Store) ||
+  auto* iface = open_struct<init::FsInterface>(
+      arg, perms::Load | perms::Store | perms::LoadCapability |
+               perms::StoreCapability);
+  if (iface == nullptr ||
+      capability_get_address(arg) != capability_get_base(arg) ||
       capability_get_length(arg) != sizeof(init::FsInterface)) {
     out("[fs]       no FsInterface handshake; file system disabled\n");
     return init::FS_BAD_REQUEST;
   }
-  auto* iface = static_cast<init::FsInterface*>(arg);
   iface->root_dir = nullptr;
   iface->root_quota = nullptr;
   iface->total_bytes = 0;
@@ -2543,10 +2569,20 @@ extern "C" int64_t compartment_main(Capability arg, Capability arg1) {
                                   iface->memory_quota);
   if (!capability_is_valid(iface->root_dir) ||
       !capability_is_valid(iface->root_quota)) {
+    uint32_t kind = 0;
+    if (Handle* h = open_record(iface->root_dir, &kind); h != nullptr) {
+      close_with_children(h);
+    }
+    if (Handle* h = open_record(iface->root_quota, &kind); h != nullptr) {
+      close_with_children(h);
+    }
+    iface->root_dir = nullptr;
+    iface->root_quota = nullptr;
     out("[fs]       no memory for init's handles; file system not mounted\n");
     iface->status = init::FS_NO_MEMORY;
     return iface->status;
   }
+  rw[SLOT_SYS_SENTRY] = nullptr;
   s_mounted = true;
   Quota root{};
   s_quotas.get(id_of(ROOT_QUOTA), &root);
