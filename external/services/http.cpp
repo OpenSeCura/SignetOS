@@ -120,7 +120,9 @@ Capability s_net_send = nullptr;
 Capability s_net_recv = nullptr;
 
 uint64_t s_lock = 0;
+bool s_lock_poisoned = false;
 IoSlot s_io_pool[IO_POOL_SLOTS];
+bool s_init_started = false;
 bool s_online = false;
 
 // --- Small utilities --------------------------------------------------------
@@ -158,20 +160,14 @@ bool ieq_n(const char* a, const char* b, size_t n) {
   return true;
 }
 
-uint64_t room(Capability cap) {
-  const uint64_t base = capability_get_base(cap);
-  const uint64_t end = base + capability_get_length(cap);
-  const uint64_t addr = capability_get_address(cap);
-  return (addr < base || addr > end) ? 0 : end - addr;
-}
+uint64_t room(Capability cap) { return cap_room(cap); }
 
 bool buffer_ok(Capability buf, uint64_t need, uint64_t bytes) {
-  return capability_is_valid(buf) && !sealing::is_sealed(buf) &&
-         capability_has_perms(buf, need) && room(buf) >= bytes;
+  return cap_buffer_ok(buf, need, static_cast<size_t>(bytes));
 }
 
 Capability vm_alloc_page(Capability funding) {
-  if (!sealing::is_sealed_as(OType::QuotaVm, funding)) return nullptr;
+  if (!is_global_sealed(OType::QuotaVm, funding, perms::Load)) return nullptr;
   using FnAlloc = decltype(&sys_vm_allocate);
   return syscall::call<FnAlloc>(s_invoke, s_vm_alloc, s_self, funding,
                                 vm::PAGE_SIZE, 0);
@@ -186,8 +182,20 @@ void vm_free_page(Capability funding, Capability page) {
 struct LockScope {
   bool taken;
   LockScope() {
+    if (__atomic_load_n(&s_lock_poisoned, __ATOMIC_ACQUIRE)) {
+      taken = false;
+      return;
+    }
     const int64_t st = lock(s_invoke, s_lock_wait, &s_lock);
-    taken = (st == init::SCHED_OK || st == init::SCHED_OWNER_DEAD);
+    if (st == init::SCHED_OWNER_DEAD) {
+      __atomic_store_n(&s_lock_poisoned, true, __ATOMIC_RELEASE);
+      unlock(s_invoke, s_lock_wake, &s_lock);
+      print(s_invoke, s_uart,
+            "[http]     ERROR: previous lock holder died; refusing calls\n");
+      taken = false;
+      return;
+    }
+    taken = (st == init::SCHED_OK);
   }
   ~LockScope() {
     if (taken) unlock(s_invoke, s_lock_wake, &s_lock);
@@ -348,7 +356,7 @@ Capability seal_endpoint(Endpoint* ep) {
 }
 
 Endpoint* unseal_endpoint(Capability h) {
-  if (!sealing::is_sealed_as(OType::SealedObject, h)) return nullptr;
+  if (!is_global_sealed(OType::SealedObject, h)) return nullptr;
   Capability raw = invoke<Capability>(s_invoke, s_seal_unseal, s_type_key, h);
   if (!capability_is_valid(raw) || room(raw) < sizeof(Endpoint)) return nullptr;
   return static_cast<Endpoint*>(raw);
@@ -583,9 +591,9 @@ extern "C" Capability http_endpoint_entry(Capability net_reach,
                                           Capability cred_cap,
                                           Capability mem_quota) {
   if (!s_online) return init::status_cap(init::HTTP_INVALID);
-  if (!sealing::is_sealed_as(OType::NetReach, net_reach) ||
-      !sealing::is_sealed_as(OType::NetQuota, net_quota) ||
-      !sealing::is_sealed_as(OType::QuotaVm, mem_quota) ||
+  if (!is_global_sealed(OType::NetReach, net_reach) ||
+      !is_global_sealed(OType::NetQuota, net_quota) ||
+      !is_global_sealed(OType::QuotaVm, mem_quota, perms::Load) ||
       !buffer_ok(spec_cap, perms::Load, sizeof(init::HttpEndpointSpec))) {
     return init::status_cap(init::HTTP_BAD_REQUEST);
   }
@@ -611,10 +619,16 @@ extern "C" Capability http_endpoint_entry(Capability net_reach,
       return init::status_cap(init::HTTP_BAD_REQUEST);
     }
     const uint64_t avail = room(cred_cap);
-    const size_t n = avail < sizeof(cred) - 1 ? static_cast<size_t>(avail)
-                                              : sizeof(cred) - 1;
-    copy_bytes(cred, cred_cap, n);
-    cred[n] = '\0';
+    const size_t scan = avail < sizeof(cred) ? static_cast<size_t>(avail)
+                                             : sizeof(cred);
+    copy_bytes(cred, cred_cap, scan);
+    // Reject credentials that do not fit with a NUL terminator instead of
+    // silently truncating them.
+    if (avail >= sizeof(cred) && cstr_len(cred, sizeof(cred)) == sizeof(cred)) {
+      secure_zero(cred, sizeof(cred));
+      return init::status_cap(init::HTTP_BAD_REQUEST);
+    }
+    if (scan < sizeof(cred)) cred[scan] = '\0';
     if (cred[0] != '\0') {
       if (!safe_cred_header(cred, sizeof(cred))) {
         secure_zero(cred, sizeof(cred));
@@ -692,7 +706,7 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
                                         Capability spec_cap,
                                         Capability mem_quota) {
   if (!s_online) return init::status_cap(init::HTTP_INVALID);
-  if (!sealing::is_sealed_as(OType::QuotaVm, mem_quota) ||
+  if (!is_global_sealed(OType::QuotaVm, mem_quota, perms::Load) ||
       !buffer_ok(spec_cap, perms::Load, sizeof(init::HttpDeriveSpec))) {
     return init::status_cap(init::HTTP_BAD_REQUEST);
   }
@@ -763,6 +777,9 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
           copy_bytes(child->cred_header, parent->cred_header,
                      sizeof(child->cred_header));
         }
+        // Pin refcount while sealing outside s_lock so a concurrent
+        // http.close(parent) cannot free `child` before `seal_endpoint` finishes.
+        child->refcount = 1;
         attach_endpoint(child, parent);
       }
     }
@@ -774,13 +791,28 @@ extern "C" Capability http_derive_entry(Capability parent_cap,
   }
 
   Capability handle = seal_endpoint(child);
-  if (!capability_is_valid(handle)) {
+  bool still_open = false;
+  {
     LockScope locked;
     if (locked.taken) {
-      detach_endpoint(child);
-      destroy_endpoint_now(child);
+      if (child->refcount > 0) child->refcount -= 1;
+      if (!capability_is_valid(handle) && child->is_open != 0) {
+        detach_endpoint(child);
+        child->is_open = 0;
+        child->has_cred = 0;
+        secure_zero(child->cred_header, sizeof(child->cred_header));
+      }
+      still_open = (child->is_open != 0);
+      if (!still_open && child->refcount == 0) {
+        destroy_endpoint_now(child);
+      }
     }
+  }
+  if (!capability_is_valid(handle)) {
     return init::status_cap(init::HTTP_NO_MEMORY);
+  }
+  if (!still_open) {
+    return init::status_cap(init::HTTP_INVALID);
   }
   return handle;
 }
@@ -1131,7 +1163,9 @@ SIGNETOS_FAULT_HANDLER compartment_error_handler(::signetos::fault::ErrorState*)
 }
 
 extern "C" int64_t compartment_main(Capability) {
-  if (s_online) return 0;
+  if (__atomic_exchange_n(&s_init_started, true, __ATOMIC_ACQ_REL)) {
+    return s_online ? 0 : -1;
+  }
   Capability* rw = rw_table();
   s_self = rw[compartment::SLOT_SELF];
   s_invoke = rw[SLOT_SYS_COMP_INVOKE];
@@ -1144,9 +1178,11 @@ extern "C" int64_t compartment_main(Capability) {
   Capability naming_lookup = rw[SLOT_NAMING_LOOKUP];
   if (!sealing::is_sealed_as(OType::Compartment, s_self) ||
       !capability_is_valid(s_invoke) ||
-      !sealing::is_sealed_as(OType::EntryPoint, s_vm_alloc) ||
-      !sealing::is_sealed_as(OType::EntryPoint, s_vm_dealloc) ||
-      !sealing::is_sealed_as(OType::EntryPoint, naming_lookup)) {
+      !is_global_sealed(OType::EntryPoint, s_vm_alloc) ||
+      !is_global_sealed(OType::EntryPoint, s_vm_dealloc) ||
+      !is_global_sealed(OType::EntryPoint, s_lock_wait) ||
+      !is_global_sealed(OType::EntryPoint, s_lock_wake) ||
+      !is_global_sealed(OType::EntryPoint, naming_lookup)) {
     return -1;
   }
 
@@ -1159,10 +1195,14 @@ extern "C" int64_t compartment_main(Capability) {
   s_net_send = lookup_name(s_invoke, naming_lookup, "net.send");
   s_net_recv = lookup_name(s_invoke, naming_lookup, "net.recv");
 
-  if (!capability_is_valid(s_seal_mint) || !capability_is_valid(s_seal_seal) ||
-      !capability_is_valid(s_seal_unseal) || !capability_is_valid(s_net_derive) ||
-      !capability_is_valid(s_net_close) || !capability_is_valid(s_net_connect) ||
-      !capability_is_valid(s_net_send) || !capability_is_valid(s_net_recv)) {
+  if (!is_global_sealed(OType::EntryPoint, s_seal_mint) ||
+      !is_global_sealed(OType::EntryPoint, s_seal_seal) ||
+      !is_global_sealed(OType::EntryPoint, s_seal_unseal) ||
+      !is_global_sealed(OType::EntryPoint, s_net_derive) ||
+      !is_global_sealed(OType::EntryPoint, s_net_close) ||
+      !is_global_sealed(OType::EntryPoint, s_net_connect) ||
+      !is_global_sealed(OType::EntryPoint, s_net_send) ||
+      !is_global_sealed(OType::EntryPoint, s_net_recv)) {
     print(s_invoke, s_uart, "[http]     WARNING: missing seal.* or net.*\n");
     return -1;
   }
@@ -1170,7 +1210,7 @@ extern "C" int64_t compartment_main(Capability) {
   Capability rec = capability_set_bounds(
       reinterpret_cast<Capability>(s_type_record), sizeof(s_type_record));
   s_type_key = invoke<Capability>(s_invoke, s_seal_mint, rec);
-  if (!sealing::is_sealed_as(OType::TypeKey, s_type_key)) {
+  if (!is_global_sealed(OType::TypeKey, s_type_key)) {
     print(s_invoke, s_uart, "[http]     WARNING: could not mint TypeKey\n");
     return -1;
   }
@@ -1188,6 +1228,10 @@ extern "C" int64_t compartment_main(Capability) {
       return -1;
     }
   }
+  rw[SLOT_SYS_SENTRY] = nullptr;
+  rw[SLOT_NAMING_PUBLISH] = nullptr;
+  rw[SLOT_NAMING_LOOKUP] = nullptr;
+  s_seal_mint = nullptr;
 
   s_online = true;
   print(s_invoke, s_uart,
