@@ -48,9 +48,6 @@ namespace {
   M_SYSCALL(X, SYS_COMP_INVOKE, compartment_invoke)      \
   M_SERVICE(X, UART_SENTRY, "uart")
 SIGNETOS_MANIFEST(NAMING_MANIFEST, 128 * 1024)
-// Runtime slots: the two entry points minted in the handshake.
-constexpr size_t SLOT_PUBLISH_ENTRY = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 0;
-constexpr size_t SLOT_LOOKUP_ENTRY  = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 1;
 
 constexpr size_t MAX_ENTRIES = 128;
 
@@ -61,6 +58,8 @@ struct alignas(16) Entry {
 
 Entry s_table[MAX_ENTRIES];
 size_t s_count = 0;
+uint32_t s_pub_lock = 0;
+bool s_online = false;
 
 // Reads a NUL-terminated name from a Load capability into `out` (1..NAME_MAX-1
 // bytes). Returns false if `name_cap` is invalid, sealed, lacks Load, or is not
@@ -70,13 +69,10 @@ bool read_name(Capability name_cap, char (&out)[init::NAME_MAX]) {
       !capability_has_perms(name_cap, perms::Load)) {
     return false;
   }
-  const uint64_t end =
-      capability_get_base(name_cap) + capability_get_length(name_cap);
-  const uint64_t addr = capability_get_address(name_cap);
-  if (end <= addr) {
+  const uint64_t avail = cap_room(name_cap);
+  if (avail == 0) {
     return false;
   }
-  const uint64_t avail = end - addr;
   const size_t limit =
       avail < init::NAME_MAX ? static_cast<size_t>(avail) : init::NAME_MAX;
   const auto* src = reinterpret_cast<const char*>(name_cap);
@@ -104,8 +100,8 @@ bool same_name(const char* a, const char* b) {
   return true;
 }
 
-Entry* find(const char* name) {
-  for (size_t i = 0; i < s_count; ++i) {
+Entry* find(const char* name, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
     if (same_name(s_table[i].name, name)) {
       return &s_table[i];
     }
@@ -121,21 +117,27 @@ extern "C" int64_t naming_publish_entry(Capability name_cap,
                                         Capability sentry) {
   char name[init::NAME_MAX];
   if (!read_name(name_cap, name) ||
-      !sealing::is_sealed_as(OType::EntryPoint, sentry)) {
+      !is_global_sealed(OType::EntryPoint, sentry)) {
     return init::NAMING_BAD_REQUEST;
   }
-  if (find(name) != nullptr) {
+  while (__atomic_exchange_n(&s_pub_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+  }
+  const size_t count = __atomic_load_n(&s_count, __ATOMIC_RELAXED);
+  if (find(name, count) != nullptr) {
+    __atomic_store_n(&s_pub_lock, 0u, __ATOMIC_RELEASE);
     return init::NAMING_EXISTS;
   }
-  if (s_count >= MAX_ENTRIES) {
+  if (count >= MAX_ENTRIES) {
+    __atomic_store_n(&s_pub_lock, 0u, __ATOMIC_RELEASE);
     return init::NAMING_FULL;
   }
-  Entry& e = s_table[s_count];
+  Entry& e = s_table[count];
   for (size_t i = 0; i < init::NAME_MAX; ++i) {
     e.name[i] = name[i];
   }
   e.sentry = sentry;
-  s_count += 1;
+  __atomic_store_n(&s_count, count + 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_pub_lock, 0u, __ATOMIC_RELEASE);
   return init::NAMING_OK;
 }
 
@@ -144,7 +146,8 @@ extern "C" Capability naming_lookup_entry(Capability name_cap) {
   if (!read_name(name_cap, name)) {
     return init::status_cap(init::NAMING_BAD_REQUEST);
   }
-  Entry* e = find(name);
+  const size_t count = __atomic_load_n(&s_count, __ATOMIC_ACQUIRE);
+  Entry* e = find(name, count);
   if (e == nullptr) {
     return init::status_cap(init::NAMING_NOT_FOUND);
   }
@@ -152,6 +155,9 @@ extern "C" Capability naming_lookup_entry(Capability name_cap) {
 }
 
 extern "C" int64_t compartment_main(Capability arg) {
+  if (__atomic_exchange_n(&s_online, true, __ATOMIC_ACQ_REL)) {
+    return -1;
+  }
   Capability* rw = rw_table();
 
   Capability self_comp = rw[compartment::SLOT_SELF];
@@ -159,23 +165,31 @@ extern "C" int64_t compartment_main(Capability arg) {
   Capability gate_invoke = rw[SLOT_SYS_COMP_INVOKE];
   Capability uart_sentry = rw[SLOT_UART_SENTRY];
 
-  if (!sealing::is_sealed_as(OType::Compartment, self_comp)) {
+  auto* iface = open_struct<init::NamingInterface>(
+      arg, perms::Store | perms::StoreCapability);
+  if (!sealing::is_sealed_as(OType::Compartment, self_comp) ||
+      !sealing::is_entry(gate_invoke) ||
+      !sealing::is_sealed_as(OType::EntryPoint, gate_sentry) ||
+      iface == nullptr) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     return -1;
   }
 
   // Hand the two operation entry points back to the caller (`init`).
-  if (capability_is_valid(arg) &&
-      capability_get_length(arg) >= sizeof(init::NamingInterface)) {
-    auto* iface = reinterpret_cast<init::NamingInterface*>(arg);
-    iface->publish = mint_entry(gate_invoke, gate_sentry, self_comp,
-                                reinterpret_cast<const void*>(
-                                    &naming_publish_entry));
-    iface->lookup = mint_entry(gate_invoke, gate_sentry, self_comp,
-                               reinterpret_cast<const void*>(
-                                   &naming_lookup_entry));
-    rw[SLOT_PUBLISH_ENTRY] = iface->publish;
-    rw[SLOT_LOOKUP_ENTRY] = iface->lookup;
+  const Capability pub = mint_entry(
+      gate_invoke, gate_sentry, self_comp,
+      reinterpret_cast<const void*>(&naming_publish_entry));
+  const Capability lkp = mint_entry(
+      gate_invoke, gate_sentry, self_comp,
+      reinterpret_cast<const void*>(&naming_lookup_entry));
+  if (!sealing::is_sealed_as(OType::EntryPoint, pub) ||
+      !sealing::is_sealed_as(OType::EntryPoint, lkp)) {
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
+    return -1;
   }
+  iface->publish = pub;
+  iface->lookup = lkp;
+  rw[SLOT_SYS_SENTRY] = nullptr;
 
   print(gate_invoke, uart_sentry,
         "[naming]   Service registry online (publish/lookup entry points)\n");
