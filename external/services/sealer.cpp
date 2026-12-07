@@ -68,13 +68,6 @@ namespace {
   M_SERVICE(X, NAMING_PUBLISH, "naming.publish")
 SIGNETOS_MANIFEST(SEALER_MANIFEST, 128 * 1024)
 
-// Runtime slots: the four entry points minted at startup, kept so that the
-// table records everything this compartment has made.
-constexpr size_t SLOT_MINT_ENTRY   = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 0;
-constexpr size_t SLOT_DERIVE_ENTRY = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 1;
-constexpr size_t SLOT_SEAL_ENTRY   = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 2;
-constexpr size_t SLOT_UNSEAL_ENTRY = compartment::RW_SLOT_SEED_BASE + MANIFEST_COUNT + 3;
-
 // The authorities, copied out of the table once they have been checked.
 vseal::Authority s_auth;
 bool s_online = false;
@@ -109,7 +102,7 @@ extern "C" int64_t compartment_main(Capability arg) {
   const Capability uart_sentry = rw[SLOT_UART_SENTRY];
   const Capability naming_publish = rw[SLOT_NAMING_PUBLISH];
 
-  if (s_online) {
+  if (__atomic_exchange_n(&s_online, true, __ATOMIC_ACQ_REL)) {
     return -1;  // set up once, by `init`
   }
   s_auth.key = rw[SLOT_SEAL_KEY];
@@ -121,38 +114,45 @@ extern "C" int64_t compartment_main(Capability arg) {
       !vseal::authority_ok(s_auth)) {
     s_auth.key = nullptr;
     s_auth.object = nullptr;
+    __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
     return -1;
   }
 
   struct Op {
     const char* name;
     const void* fn;
-    size_t slot;
   };
   const Op ops[] = {
-      {"seal.mint", reinterpret_cast<const void*>(&sealer_mint_entry),
-       SLOT_MINT_ENTRY},
-      {"seal.derive", reinterpret_cast<const void*>(&sealer_derive_entry),
-       SLOT_DERIVE_ENTRY},
-      {"seal.seal", reinterpret_cast<const void*>(&sealer_seal_entry),
-       SLOT_SEAL_ENTRY},
-      {"seal.unseal", reinterpret_cast<const void*>(&sealer_unseal_entry),
-       SLOT_UNSEAL_ENTRY},
+      {"seal.mint", reinterpret_cast<const void*>(&sealer_mint_entry)},
+      {"seal.derive", reinterpret_cast<const void*>(&sealer_derive_entry)},
+      {"seal.seal", reinterpret_cast<const void*>(&sealer_seal_entry)},
+      {"seal.unseal", reinterpret_cast<const void*>(&sealer_unseal_entry)},
   };
-  for (const Op& op : ops) {
-    const Capability entry = mint_entry(gate_invoke, gate_sentry, self_comp, op.fn);
-    if (!sealing::is_sealed_as(OType::EntryPoint, entry) ||
-        publish_name(gate_invoke, naming_publish, op.name, entry) !=
-            init::NAMING_OK) {
+  Capability minted[4] = {};
+  for (size_t i = 0; i < 4; ++i) {
+    minted[i] = mint_entry(gate_invoke, gate_sentry, self_comp, ops[i].fn);
+    if (!sealing::is_sealed_as(OType::EntryPoint, minted[i])) {
       print(gate_invoke, uart_sentry,
-            "[sealer]   WARNING: could not mint or publish an entry point\n");
+            "[sealer]   WARNING: could not mint an entry point\n");
+      s_auth.key = nullptr;
+      s_auth.object = nullptr;
+      __atomic_store_n(&s_online, false, __ATOMIC_RELEASE);
+      return -1;
+    }
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    if (publish_name(gate_invoke, naming_publish, ops[i].name, minted[i]) !=
+        init::NAMING_OK) {
+      print(gate_invoke, uart_sentry,
+            "[sealer]   WARNING: could not publish an entry point\n");
       s_auth.key = nullptr;
       s_auth.object = nullptr;
       return -1;
     }
-    rw[op.slot] = entry;
   }
-  s_online = true;
+  // Drop startup-only gates once `seal.*` entries are published.
+  rw[SLOT_SYS_SENTRY] = nullptr;
+  rw[SLOT_NAMING_PUBLISH] = nullptr;
 
   print(gate_invoke, uart_sentry,
         "[sealer]   Sealing service online: seal.* published\n");
