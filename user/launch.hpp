@@ -97,6 +97,7 @@ constexpr size_t VM_MAX = 3ULL * 1024 * 1024 * 1024;
 constexpr uint64_t DISK_MAX = 1024 * 1024;  // the most a program may ask
 constexpr uint64_t NET_MAX_BYTES = 512 * 1024 * 1024;
 constexpr uint32_t NET_MAX_SOCKETS = 256;
+constexpr uint32_t NPU_MAX_SESSIONS = 4;
 constexpr size_t STACK_BYTES = 64 * 1024;
 // CPU per PERIOD_US: what a program gets if it asks for none, and the most
 // one may ask for (a QUOTA_SCHED entry in its manifest). The most is what
@@ -359,17 +360,21 @@ inline Capability read_all(const Starter& starter, Capability dir,
   }
   Capability memory = nullptr;
   if (*error == init::FS_OK) {
-    const size_t bytes =
-        (static_cast<size_t>(stat.size) + vm::PAGE_SIZE) & ~(vm::PAGE_SIZE - 1);
-    memory = with_reclaim(
-        starter,
-        [&] {
-          return syscall::call<FnAlloc>(starter.invoke, starter.vm_allocate,
-                                        starter.self, starter.vm_quota, bytes,
-                                        0);
-        },
-        [](Capability result) { return capability_is_valid(result); });
-    *error = capability_is_valid(memory) ? init::FS_OK : init::FS_NO_MEMORY;
+    if (stat.size > (~size_t{0}) - vm::PAGE_SIZE) {
+      *error = init::FS_TOO_LARGE;
+    } else {
+      const size_t bytes =
+          (static_cast<size_t>(stat.size) + vm::PAGE_SIZE) & ~(vm::PAGE_SIZE - 1);
+      memory = with_reclaim(
+          starter,
+          [&] {
+            return syscall::call<FnAlloc>(starter.invoke, starter.vm_allocate,
+                                          starter.self, starter.vm_quota, bytes,
+                                          0);
+          },
+          [](Capability result) { return capability_is_valid(result); });
+      *error = capability_is_valid(memory) ? init::FS_OK : init::FS_NO_MEMORY;
+    }
   }
   if (*error == init::FS_OK) {
     const int64_t bytes_read =
@@ -414,6 +419,10 @@ struct Scratch {
   char* text = nullptr;
   Scratch(const Starter& starter, size_t bytes) : starter(starter) {
     using FnAlloc = decltype(&sys_vm_allocate);
+    if (bytes == 0 || bytes > (~size_t{0}) - (vm::PAGE_SIZE - 1)) {
+      text = nullptr;
+      return;
+    }
     const size_t size = (bytes + vm::PAGE_SIZE - 1) & ~(vm::PAGE_SIZE - 1);
     const Capability memory = with_reclaim(
         starter,
@@ -508,10 +517,19 @@ inline bool same_word(const char* word, size_t length, const char* text) {
   return text[length] == '\0';
 }
 
+inline uint64_t neg_u64(int64_t value) {
+  return uint64_t{0} - static_cast<uint64_t>(value);
+}
+
 inline uint64_t parse_number(const char* text) {
+  constexpr uint64_t kMax = ~uint64_t{0};
   uint64_t value = 0;
   for (; *text >= '0' && *text <= '9'; ++text) {
-    value = (value * 10) + static_cast<uint64_t>(*text - '0');
+    const uint64_t digit = static_cast<uint64_t>(*text - '0');
+    if (value > (kMax - digit) / 10) {
+      return kMax;
+    }
+    value = (value * 10) + digit;
   }
   return value;
 }
@@ -528,12 +546,15 @@ inline void format_decimal(uint64_t value, char* text) {
   }
 }
 
-// The ID of `program`, into `id`. False if it has none.
-inline bool find_id(const Starter& starter, const char* program, char* id) {
+// The ID of `program`, into `id`. Sets `*status_out` (if provided) to FS_OK
+// when found, FS_NOT_FOUND when absent, or the underlying read error.
+inline bool find_id(const Starter& starter, const char* program, char* id,
+                    int64_t* status_out = nullptr) {
   uint64_t size = 0;
   int64_t error = init::FS_OK;
   const Capability text = read_all(starter, starter.apps, LIST, &size, &error);
   if (text == nullptr) {
+    if (status_out != nullptr) *status_out = error;
     return false;
   }
   bool found = false;
@@ -549,12 +570,16 @@ inline bool find_id(const Starter& starter, const char* program, char* id) {
     }
   }
   release(starter, text);
+  if (status_out != nullptr) {
+    *status_out = found ? init::FS_OK : init::FS_NOT_FOUND;
+  }
   return found;
 }
 
 // Gives `program` an ID: one above any in the list, and not the name of
 // anything left in /apps or under the starter's quota.
 inline int64_t add_id(const Starter& starter, const char* program, char* id) {
+  constexpr uint64_t kMax = ~uint64_t{0};
   uint64_t size = 0;
   int64_t error = init::FS_OK;
   const Capability text = read_all(starter, starter.apps, LIST, &size, &error);
@@ -565,11 +590,22 @@ inline int64_t add_id(const Starter& starter, const char* program, char* id) {
   const char* name = nullptr;
   size_t name_length = 0;
   char entry_id[ID_MAX];
+  bool overflow = false;
   for (const char* cursor = static_cast<const char*>(text);
        text != nullptr && next_entry(cursor, &name, &name_length, entry_id);) {
-    next = parse_number(entry_id) >= next ? parse_number(entry_id) + 1 : next;
+    const uint64_t parsed = parse_number(entry_id);
+    if (parsed == kMax) {
+      overflow = true;
+      break;
+    }
+    if (parsed >= next) {
+      next = parsed + 1;
+    }
   }
   release(starter, text);
+  if (overflow) {
+    return init::FS_TOO_LARGE;
+  }
   for (;; ++next) {
     format_decimal(next, id);
     ScopedHandle dir(starter);
@@ -578,9 +614,19 @@ inline int64_t add_id(const Starter& starter, const char* program, char* id) {
                                 ro_str(id), 0u, starter.vm_quota);
     quota.handle = fs<Capability>(starter, init::FS_CALL_OPEN, starter.disk,
                                   ro_str(id), 0u, starter.vm_quota);
-    if (status_of(dir.handle) == init::FS_NOT_FOUND &&
-        status_of(quota.handle) == init::FS_NOT_FOUND) {
+    const int64_t dir_st = status_of(dir.handle);
+    const int64_t quota_st = status_of(quota.handle);
+    if (dir_st == init::FS_NOT_FOUND && quota_st == init::FS_NOT_FOUND) {
       break;
+    }
+    if (dir_st != init::FS_OK && dir_st != init::FS_NOT_FOUND) {
+      return dir_st;
+    }
+    if (quota_st != init::FS_OK && quota_st != init::FS_NOT_FOUND) {
+      return quota_st;
+    }
+    if (next == kMax) {
+      return init::FS_TOO_LARGE;
     }
   }
   // One write, so the line goes in whole.
@@ -692,11 +738,18 @@ inline Capability open_fs_handle(const Starter& starter,
   return handle;
 }
 
+struct NetBudget {
+  uint64_t tx_left = NET_MAX_BYTES;
+  uint64_t rx_left = NET_MAX_BYTES;
+  uint32_t sockets_left = NET_MAX_SOCKETS;
+};
+
 // Step 3 for a NET_REACH or QUOTA_NET entry, paid for by `memory_quota`.
 inline Capability open_net_handle(const Starter& starter,
                                   const init::ManifestEntry& entry,
                                   Capability memory_quota, const Pick* picks,
-                                  size_t pick_count, const char** source) {
+                                  size_t pick_count, NetBudget* budget,
+                                  const char** source) {
   if (entry.kind == init::MANIFEST_NET_REACH) {
     Capability base = starter.net_reach;
     for (size_t i = 0; i < pick_count; ++i) {
@@ -733,12 +786,22 @@ inline Capability open_net_handle(const Starter& starter,
       !capability_is_valid(starter.net[init::NET_CALL_QUOTA])) {
     return init::status_cap(init::NET_NO_DEVICE);
   }
-  const uint64_t tx = entry.amount > NET_MAX_BYTES ? NET_MAX_BYTES : entry.amount;
-  const uint64_t rx = entry.param > NET_MAX_BYTES ? NET_MAX_BYTES : entry.param;
-  const uint32_t socks = entry.count > NET_MAX_SOCKETS ? NET_MAX_SOCKETS : entry.count;
+  const uint64_t tx =
+      entry.amount > budget->tx_left ? budget->tx_left : entry.amount;
+  const uint64_t rx =
+      entry.param > budget->rx_left ? budget->rx_left : entry.param;
+  const uint32_t socks =
+      entry.count > budget->sockets_left ? budget->sockets_left : entry.count;
   init::NetQuotaSpec spec{tx, rx, socks, entry.perms & init::NET_RIGHT_QUOTA_ALL, 0};
-  return net<Capability>(starter, init::NET_CALL_QUOTA, starter.net_quota,
-                         bounded(&spec), memory_quota);
+  Capability handle = net<Capability>(starter, init::NET_CALL_QUOTA,
+                                      starter.net_quota, bounded(&spec),
+                                      memory_quota);
+  if (capability_is_valid(handle)) {
+    budget->tx_left -= tx;
+    budget->rx_left -= rx;
+    budget->sockets_left -= socks;
+  }
+  return handle;
 }
 
 // Step 3 for an HTTP_ENDPOINT entry, paid for by `memory_quota`.
@@ -825,9 +888,9 @@ inline bool fill_seeds(const Starter& starter, const char* program,
   }
   char id[ID_MAX];
   id[0] = '\0';
-  int64_t id_status =
-      find_id(starter, program, id) ? init::FS_OK : init::FS_NOT_FOUND;
-  if (id_status != init::FS_OK && any_own) {
+  int64_t id_status = init::FS_NOT_FOUND;
+  find_id(starter, program, id, &id_status);
+  if (id_status == init::FS_NOT_FOUND && any_own) {
     id_status = add_id(starter, program, id);
   }
   if (id_status == init::FS_OK && (any_own || any_request)) {
@@ -842,6 +905,8 @@ inline bool fill_seeds(const Starter& starter, const char* program,
   }
   out(starter, " gets:");
   bool ok = true;
+  NetBudget net_budget{};
+  uint32_t npu_sessions = 0;
   for (uint32_t i = 0; i < manifest.count; ++i) {
     const init::ManifestEntry& entry = manifest.entries[i];
     const char* source = nullptr;
@@ -868,15 +933,20 @@ inline bool fill_seeds(const Starter& starter, const char* program,
         break;
       case init::MANIFEST_NET_REACH:
       case init::MANIFEST_QUOTA_NET:
-        seed = open_net_handle(starter, entry, quota, picks, pick_count, &source);
+        seed = open_net_handle(starter, entry, quota, picks, pick_count,
+                               &net_budget, &source);
         break;
       case init::MANIFEST_HTTP_ENDPOINT:
         seed = open_http_handle(starter, entry, quota, picks, pick_count, &source);
         break;
       case init::MANIFEST_NPU_SESSION:
-        if (sealing::is_sealed_as(OType::EntryPoint,
+        if (npu_sessions < NPU_MAX_SESSIONS &&
+            sealing::is_sealed_as(OType::EntryPoint,
                                   starter.npu[init::NPU_CALL_OPEN])) {
           seed = npu<Capability>(starter, init::NPU_CALL_OPEN, quota);
+          if (capability_is_valid(seed)) {
+            npu_sessions += 1;
+          }
         }
         break;
       case init::MANIFEST_QUOTA_VM:
@@ -1064,7 +1134,7 @@ inline bool wait_thread(const Starter& starter, Capability node) {
   if (status != init::SCHED_OK) {
     out_dec(starter,
             "[run]      WARNING: the program's CPU node would not go, status -",
-            static_cast<uint64_t>(-status), "\n");
+            neg_u64(status), "\n");
     return false;
   }
   return true;
@@ -1181,8 +1251,21 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   slot.compartment = nullptr;
   slot.program[0] = '\0';
   for (size_t i = 0; i < init::APP_CAPS_MAX; ++i) {
-    slot.request.caps[i] =
-        (caps != nullptr && i < cap_count) ? caps[i] : nullptr;
+    slot.request.caps[i] = nullptr;
+  }
+  if (name == nullptr || name[0] == '\0') {
+    out(starter, "[run]      missing program name\n");
+    return false;
+  }
+  for (size_t i = 0; i < init::APP_CAPS_MAX && caps != nullptr && i < cap_count;
+       ++i) {
+    if (capability_is_valid(caps[i]) &&
+        !capability_has_perms(caps[i], perms::Global)) {
+      out(starter, "[run]      refusing non-global capability argument\n");
+      for (size_t j = 0; j < i; ++j) slot.request.caps[j] = nullptr;
+      return false;
+    }
+    slot.request.caps[i] = caps[i];
   }
 
   // 1. The program and its manifest.
@@ -1329,8 +1412,10 @@ inline bool start(const Starter& starter, Slot& slot, const char* name,
   if (ok) {
     slot.quota = quota;
     size_t i = 0;
-    for (; i + 1 < init::APP_ARGS_MAX && args[i] != '\0'; ++i) {
-      slot.request.args[i] = args[i];
+    if (args != nullptr) {
+      for (; i + 1 < init::APP_ARGS_MAX && args[i] != '\0'; ++i) {
+        slot.request.args[i] = args[i];
+      }
     }
     for (; i < init::APP_ARGS_MAX; ++i) {
       slot.request.args[i] = '\0';
@@ -1378,8 +1463,7 @@ inline bool finish(const Starter& starter, Slot& slot, int64_t* status) {
   if (*status == NOT_RUN) {
     out(starter, " returned without a status\n");
   } else if (*status < 0) {
-    out_dec(starter, " exited with status -", static_cast<uint64_t>(-*status),
-            "\n");
+    out_dec(starter, " exited with status -", neg_u64(*status), "\n");
   } else {
     out_dec(starter, " exited with status ", static_cast<uint64_t>(*status),
             "\n");
@@ -1405,6 +1489,9 @@ inline bool run(const Starter& starter, const char* name, const Pick* picks,
 // `request` of program `name`, from its manifest.
 inline int64_t find_request(const Starter& starter, const char* name,
                             const char* request, init::ManifestEntry* found) {
+  if (name == nullptr || name[0] == '\0' || request == nullptr) {
+    return init::FS_BAD_REQUEST;
+  }
   Scratch file(starter, text_length(name) + 5);
   if (file.text == nullptr) {
     return init::FS_NO_MEMORY;
@@ -1462,7 +1549,11 @@ inline int64_t link(const Starter& starter, const char* name,
   }
   program_name(name, program.text);
   char id[ID_MAX];
-  if (!find_id(starter, program.text, id)) {
+  int64_t id_status = init::FS_NOT_FOUND;
+  if (!find_id(starter, program.text, id, &id_status)) {
+    if (id_status != init::FS_NOT_FOUND) {
+      return id_status;
+    }
     status = add_id(starter, program.text, id);
     if (status != init::FS_OK) {
       return status;
@@ -1489,8 +1580,9 @@ inline int64_t unlink(const Starter& starter, const char* name,
   }
   program_name(name, program.text);
   char id[ID_MAX];
-  if (!find_id(starter, program.text, id)) {
-    return init::FS_NOT_FOUND;
+  int64_t id_status = init::FS_NOT_FOUND;
+  if (!find_id(starter, program.text, id, &id_status)) {
+    return id_status;
   }
   ScopedHandle app_dir(starter);
   app_dir.handle = fs<Capability>(starter, init::FS_CALL_OPEN, starter.apps,
