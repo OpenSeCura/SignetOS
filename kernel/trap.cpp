@@ -31,6 +31,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern "C" [[noreturn]] void __signetos_resume_trap_frame(void);
+extern "C" [[noreturn]] void __signetos_resume_return_frame(void);
+
 using namespace signetos;
 
 namespace {
@@ -63,13 +66,12 @@ namespace {
 
 // The stack a fault handler runs on.
 Capability handler_stack(Capability interrupted_sp, uint64_t min_stack,
-                         TrapFrame* frame, Status* out_status) {
+                         Capability kstack, Status* out_status) {
   Capability h_sp =
       switcher::narrow_stack(interrupted_sp, min_stack, out_status);
   if (!capability_is_valid(h_sp)) {
     return nullptr;
   }
-  const Capability kstack = reinterpret_cast<Capability>(frame);
   const uint64_t k_lo = capability_get_base(kstack);
   const uint64_t k_hi = k_lo + capability_get_length(kstack);
   const uint64_t h_lo = capability_get_base(h_sp);
@@ -81,18 +83,17 @@ Capability handler_stack(Capability interrupted_sp, uint64_t min_stack,
   return h_sp;
 }
 
-// What `__signetos_trap_dispatch` returns to make `_early_trap_entry` unwind
-// at once, without entering a handler: neither null (resume) nor a tagged
-// sentry (enter it). early_trap.S tells the three apart.
-Capability unwind_sentinel() {
-  return reinterpret_cast<Capability>(static_cast<uintptr_t>(1));
-}
-
-// Sets `frame` up to run the compartment's fault handler; returns its sentry.
-Capability deliver(TrapFrame* frame, const sentry::Entry& entry,
+// Pushes a fault `TrapFrame` (copied from `spill`) onto the thread's trusted
+// stack so the faulting context survives interrupts while the fault handler
+// runs, and returns the handler's hardware sentry.
+Capability deliver(const TrapFrame* spill, const sentry::Entry& entry,
                    Capability h_sp, Capability es, uint64_t mtval2) {
-  // `frame->prev_ksp` was written by the trap vector at push
-  thread::set_kernel_sp(reinterpret_cast<Capability>(frame));
+  const Capability prev_ksp = thread::current_kernel_sp();
+  const Capability fault_ksp = capability_set_address(
+      prev_ksp, capability_get_address(prev_ksp) - sizeof(TrapFrame));
+  auto* frame = reinterpret_cast<TrapFrame*>(fault_ksp);
+  *frame = *spill;
+  frame->prev_ksp = prev_ksp;
   frame->handler_sp = h_sp;
   frame->handler_rw_table = entry.table;
   // Who faulted.
@@ -100,12 +101,15 @@ Capability deliver(TrapFrame* frame, const sentry::Entry& entry,
   frame->handler_ca0 = es;
   frame->handler_a3 = mtval2;
   frame->flags = TRAP_FLAG_FAULT;
+  frame->fault_status = 0;
 
-  // The comapartment fault handler runs with the MIE of the faulting code.
+  // The compartment fault handler runs with the MIE of the faulting code.
   uint64_t mstatus = 0;
   __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
   frame->mstatus = mstatus;
   frame->handler_mie = (mstatus & MSTATUS_MPIE) != 0 ? MSTATUS_MIE : 0;
+
+  thread::set_kernel_sp(fault_ksp);
 
   // User-space trap delivery: verify that the handler's sentry
   // (`ct0`), stack (`csp`), capability table (`ca4`/`cgp`) and first argument
@@ -120,16 +124,20 @@ Capability deliver(TrapFrame* frame, const sentry::Entry& entry,
   return entry.sentry;
 }
 
-// Abandons the faulting code without entering any handler: `frame` becomes a
-// fault frame that `unwind::resume` skips, giving the frame beneath `status`
-// (unwind.hpp). `_early_trap_entry` goes straight to its return path.
-Capability unwind_now(TrapFrame* frame, Status status) {
-  frame->flags |= TRAP_FLAG_FAULT;
-  frame->fault_status = static_cast<uint64_t>(status);
-  frame->handler_sp = nullptr;
-  frame->handler_ca0 = nullptr;
-  thread::set_kernel_sp(reinterpret_cast<Capability>(frame));
-  return unwind_sentinel();
+// Abandons the faulting code without pushing onto `t->ksp` or entering a
+// handler: unwinds `t->ksp` directly, giving the frame beneath `status`
+// (unwind.hpp), or ends the thread if nothing remains.
+[[noreturn]] Capability unwind_now(Status status) {
+  switch (unwind::unwind(status, /*faulted=*/true)) {
+    case unwind::KIND_TRAP_FRAME:
+      __signetos_resume_trap_frame();
+    case unwind::KIND_RETURN_FRAME:
+      __signetos_resume_return_frame();
+    default:
+      break;
+  }
+  thread::exit(-1);
+  debug::panic("trap: fault unwind with nothing to return to");
 }
 
 // Where `frame` keeps register xn (fault::ErrorState numbering), n = 1..31.
@@ -171,10 +179,10 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
                           TrapFrame* frame) {
   const uint64_t mepc = capability_get_address(frame->mepcc);
 
-  // WHO FAULTED: the frame beneath this one entered the code that was
-  // running and recorded whose it is; with nothing beneath, it is the
+  // WHO FAULTED: the frame on top of `t->ksp` entered the code that was
+  // running and recorded whose it is; with nothing on `t->ksp`, it is the
   // thread's initial compartment.
-  const Capability below = frame->prev_ksp;
+  const Capability below = thread::current_kernel_sp();
   Capability handle = nullptr;  // the faulting compartment
   switch (unwind::kind_at(below)) {
     case unwind::KIND_RETURN_FRAME: {
@@ -188,7 +196,7 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
         const compartment::Compartment* x = compartment::open(t->handler_comp);
         debug::fault_report("in its fault handler; unwinding", x ? x->uid : 0, mcause,
                      mepc, mtval, mtval2);
-        return unwind_now(frame, Status::Faulted);
+        return unwind_now(Status::Faulted);
       }
       handle = t->handler_comp;
       break;
@@ -202,7 +210,7 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
       sentry::Entry start{};
       if (sentry::resolve(thread::current_entry_sentry(), &start) !=
           Status::Ok) {
-        return unwind_now(frame, Status::CompartmentDestroyed);
+        return unwind_now(Status::CompartmentDestroyed);
       }
       handle = start.owner;
       break;
@@ -217,32 +225,31 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
   if (x == nullptr) {
     // Destroyed while its code ran (swept or not): nobody to hand it to, and
     // whoever is beneath hears what it would have on any other return.
-    
-    return unwind_now(frame, Status::CompartmentDestroyed);
+    return unwind_now(Status::CompartmentDestroyed);
   }
 
-  // The handler makes its kernel calls on this kernel stack (asm_macros.h,
-  // KERNEL-STACK ROOM, check 3). Without the room, no handler can run, but
-  // unwinding needs none.
-  if (thread::kernel_stack_free(reinterpret_cast<Capability>(frame)) <
-      RET_FRAME_MIN_FREE) {
+  // The trusted stack must have room for the fault `TrapFrame` plus at least
+  // one `ReturnFrame` so the handler can make kernel calls. Unwinding needs none.
+  if (!capability_is_valid(below) ||
+      thread::kernel_stack_free(below) <
+          sizeof(TrapFrame) + RET_FRAME_MIN_FREE) {
     debug::fault_report("no kernel stack for its fault handler; unwinding", x->uid,
                  mcause, mepc, mtval, mtval2);
-    return unwind_now(frame, Status::Faulted);
+    return unwind_now(Status::Faulted);
   }
 
   sentry::Entry e{};
   if (!compartment::fault_entry(handle, &e)) {
     debug::fault_report("no fault handler; unwinding", x->uid, mcause, mepc, mtval,
                  mtval2);
-    return unwind_now(frame, Status::Faulted);
+    return unwind_now(Status::Faulted);
   }
 
   // Everything below the faulting `csp`, by the stack rule, with room for
   // the ErrorState at its top and the handler's `min_stack` below that.
   Status status = Status::Ok;
   const Capability h_sp = handler_stack(
-      frame->sp, e.min_stack + sizeof(fault::ErrorState), frame, &status);
+      frame->sp, e.min_stack + sizeof(fault::ErrorState), below, &status);
   const uint64_t es_addr =
       capability_get_address(h_sp) - sizeof(fault::ErrorState);
   const Capability es = capability_set_bounds(
@@ -250,7 +257,7 @@ Capability dispatch_fault(uint64_t mcause, uint64_t mtval, uint64_t mtval2,
   if (!capability_is_valid(h_sp) || !capability_is_valid(es)) {
     debug::fault_report("no room on its stack for its fault handler; unwinding",
                  x->uid, mcause, mepc, mtval, mtval2);
-    return unwind_now(frame, Status::Faulted);
+    return unwind_now(Status::Faulted);
   }
 
   // The handler's `csp` starts just below the ErrorState: the trap vector

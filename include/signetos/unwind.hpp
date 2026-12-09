@@ -102,4 +102,10 @@ Kind kind_at(Capability ksp);
 Kind resume(Kind expected_top, Capability value,
             uint64_t verdict = fault::UNWIND);
 
+// Unwinds the trusted stack after the running/parked activation in `t->spill`
+// has already been abandoned (either its compartment was destroyed & swept, or
+// it raised an unhandled synchronous fault). Delivers `status` to the nearest
+// live `ReturnFrame` beneath, or returns KIND_NONE if nothing remains.
+Kind unwind(Status status, bool faulted);
+
 }  // namespace signetos::unwind

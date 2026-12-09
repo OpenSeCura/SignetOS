@@ -24,21 +24,14 @@
  * `kernel/early_trap.S`, and by `sentry.cpp`, which
  * static_asserts the offsets against the C++ structs they describe.
  *
- * PER-HART KERNEL STACK POINTER (`mscratchc`)
- * -------------------------------------------
- * Each hart stores its active thread's kernel stack pointer in its `mscratchc`
- * capability CSR (the boot kernel stack when running in host context with no
- * active user thread). Because `mscratchc` is a machine CSR, compartments
- * (which lack `AccessSystemRegs`) cannot read or modify it, and each hart has
- * its own independent register with no global `.bss` state.
- *
- * The kernel stack holds frames only: the `TrapFrame`s of traps taken in the
- * thread and the one it is parked in while it does not run (thread.hpp,
- * PARKED THREADS), and one `ReturnFrame` per call that is in progress
- * through the switcher. Kernel C++ that runs on behalf of a call
- * (a system call body) runs on the caller's own stack, narrowed, exactly like
- * a compartment callee does; only the switcher's own helpers and the trap
- * dispatcher run on the kernel stack, directly below the frame they manage.
+ * PER-HART `Cpu` BLOCK (`mscratchc`)
+ * ----------------------------------
+ * Each hart keeps a bounded capability to its `thread::Cpu` in `mscratchc`:
+ *   +0  spill       active `TrapFrame*` (`t->spill` or `Cpu::host_spill`)
+ *   +16 ksp         active thread's trusted stack cursor (`ReturnFrame`s and
+ *                   synchronous fault `TrapFrame`s only)
+ *   +32 trap_stack  per-hart 16 KiB kernel stack used by switcher/trap/switch C++
+ *   +48 scratch     1-slot scratch for `ct1` on trap/park entry (scrubbed to null)
  *
  * KERNEL STACK FRAME LAYOUTS
  * --------------------------
@@ -110,13 +103,10 @@
  *
  * FRAME LINK
  * ----------
- * Offset 48 of every frame on a kernel stack holds the kernel SP from just
- * above it: a capability with the kernel stack's own bounds and address
- * `frame + size`. Every push sequence writes it (`sys_compartment_invoke`,
- * `sys_thread_switch`, the trap vector, `thread::create`), and no
- * compartment can hold a capability with those bounds, so it is what
- * identifies a frame and its kind (`unwind::kind_at`): the address says how
- * big the frame is. Popping a frame is setting `mscratchc` to it.
+ * Offset 48 of every frame on `t->ksp` (`sys_compartment_invoke` and
+ * `trap::deliver`) holds the previous trusted-stack cursor (`frame + size`,
+ * with the trusted stack's bounds). `unwind::kind_at` identifies frames by
+ * that distance; popping a frame writes it back to `cpu->ksp`.
  *
  * FLOATING POINT
  * --------------
@@ -178,6 +168,12 @@
  * or switched threads in between.
  */
 
+/* Offsets inside the per-hart `thread::Cpu` block kept in `mscratchc`. */
+#define CPU_SPILL               0
+#define CPU_KSP                 16
+#define CPU_TRAP_STACK          32
+#define CPU_SCRATCH             48
+
 #define FRAME_SP                16
 #define FRAME_LINK              48
 /* Where `ctp` is saved: TrapFrame, and ReturnFrame. */
@@ -212,56 +208,11 @@
 #define RET_FRAME_FCSR          512
 #define RET_FRAME_SIZE          528
 
-/*
- * KERNEL-STACK ROOM
- * -----------------
- * Two checks, one constant. Together they keep this true: wherever a trap
- * can be taken, the kernel stack has room for its `TrapFrame` and for
- * dispatching it -- to the interrupt handler's thread, to a fault handler,
- * or to unwinding. The trap vector itself checks nothing (it has no free
- * register before it stores), so this is what keeps it from overflowing the
- * kernel stack. No interrupt handler runs on the interrupted thread (trap.hpp),
- * so an interrupt costs that thread its `TrapFrame` and the dispatcher, up
- * to where the handler is resumed on its own kernel stack
- * (`__thread_resume_on`).
- *
- *   1. `sys_compartment_invoke` pushes a `ReturnFrame` only if at least
- *      RET_FRAME_MIN_FREE bytes are free. That covers the frame (528) plus
- *      the most its callee puts on the kernel stack: `_prepare` (240, plus
- *      `sentry::resolve` 128 and `compartment::open` 32); for
- *      `sys_thread_switch` the `TrapFrame` it parks its caller in (912) and
- *      `__signetos_thread_dispatch` with the resume path under it (96 +
- *      `resume` 48 + `unwind::resume` 176 + `install_context` 144 = 464;
- *      `sys_trap_wait`'s is the same frame and 432); or a trap in the callee
- *      -- an interrupt anywhere in compartment code, or a fault (compartment
- *      code, or a kernel bug) -- one `TrapFrame` (912) plus the trap
- *      dispatcher's deepest path (`__signetos_trap_dispatch` 272 +
- *      `debug::fault_report` 112 + `uart::print_dec` 48 = 432; waking the
- *      handler is 272 + 96, and a poke that stops the hart, smp.hpp, is
- *      272 + `irq::on_poke` 16 + `smp::on_poke` 48), so the trap is
- *      dispatched instead of overflowing. Any of these may end in a check
- *      of a page (revoke.hpp, KERNEL LOADS), which costs this stack 80
- *      bytes however deep the check goes (`revoke::check_slow` 48 +
- *      `__signetos_check_on` 32): the check itself runs on the hart's own
- *      stack. The deepest is the thread switch: 528 + 912 + 464 + 80 =
- *      1984, which leaves 112.
- *   2. `__signetos_trap_dispatch` enters a fault handler (fault.hpp) only if
- *      at least RET_FRAME_MIN_FREE bytes are free below the fault's
- *      `TrapFrame`: enough for the handler's kernel calls (check 1), and for
- *      a trap inside the handler (912 + 432). A fault inside a fault handler
- *      is never delivered again: it unwinds (fault.hpp), so a faulting
- *      handler costs one more `TrapFrame` at most. A fault with less than
- *      RET_FRAME_MIN_FREE free below its `TrapFrame` is reported and unwound,
- *      not delivered.
- *
- * On a 8048-byte thread kernel stack (two pages, `THREAD_STATE_PAGES`, less
- * the 144-byte `ThreadState`) this allows a thread twelve nested
- * compartment calls (each 528 bytes; check 1 refuses the thirteenth at 1712
- * free), and kernel calls on top of them down to check 1. Frame sizes are
- * from `llvm-objdump` of the -O2 kernel; re-measure if the trap path or these
- * helpers grow.
- */
-#define RET_FRAME_MIN_FREE      2096
+/* Interrupts, thread switches, and all switcher/trap C++ helpers spill into
+ * `t->spill` and run on the per-hart `trap_stack`. `t->ksp` holds only
+ * `ReturnFrame`s and synchronous fault `TrapFrame`s (checked before pushing in
+ * `dispatch_fault`), so `sys_compartment_invoke` only needs one `ReturnFrame`. */
+#define RET_FRAME_MIN_FREE      RET_FRAME_SIZE
 
 /* `sentry::ENTRY_FLAG_TRUSTED` (sentry.hpp), as tested on `RET_FRAME_FLAGS`. */
 #define ENTRY_TRUSTED           1

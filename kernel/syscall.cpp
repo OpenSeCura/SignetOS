@@ -52,12 +52,14 @@ alignas(16) sentry::EntryRecord s_entries[kSyscallCount];
 // not, and the switcher's first instruction is a CSR access).
 Capability s_invoke_gate = nullptr;
 
-// Stack each entry asks of its caller. Only `thread_switch` and `trap_wait`
-// are special: the `TrapFrame` they park their caller in and the C++ they
-// call live on the kernel stack.
+// Stack each entry asks of its caller. `thread_switch`, `trap_wait`, and
+// `thread_exit` switch onto the per-hart trap stack themselves and never use
+// a slice of the caller's stack.
 constexpr uint64_t stack_for(Id id) {
-  return id == Id::thread_switch || id == Id::trap_wait ? 0
-                                                        : SYSCALL_STACK_BYTES;
+  return id == Id::thread_switch || id == Id::trap_wait ||
+                 id == Id::thread_exit
+             ? 0
+             : SYSCALL_STACK_BYTES;
 }
 
 }  // namespace
@@ -301,11 +303,6 @@ extern "C" capability_thread_t sys_thread_create(
     capability_quota_thread_mem_t thread_mem_quota, size_t stack_size,
     Sentry entry_point, capability_t initial_arg) {
   return ::signetos::thread::create(thread_mem_quota, stack_size, entry_point, initial_arg);
-}
-
-extern "C" uint64_t sys_thread_exit(int status) {
-  ::signetos::thread::exit(status);
-  return 0;
 }
 
 extern "C" uint64_t sys_thread_kill(capability_thread_t thread) {

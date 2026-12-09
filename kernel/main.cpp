@@ -51,8 +51,10 @@ extern "C" void kernel_main(Capability root_data_cap, uint64_t hartid,
   frame::discover(root_data_cap, dtb_cap);
   vm::init(root_data_cap);
 
-  // Initialize UART Console
+  // Initialize UART Console and this hart's per-CPU `mscratchc` block so any
+  // early trap can spill into `host_spill` and report cleanly.
   uart::init(root_data_cap);
+  thread::init_hart(hartid);
 
   // Establish the sealing authority root. Every subsystem below assumes its
   // `sealing::authority_for(OType)` is valid, so this is fatal.
@@ -92,7 +94,6 @@ extern "C" void kernel_main(Capability root_data_cap, uint64_t hartid,
   compartment::init();
   loader::init(system_quota);
   thread::init();
-  thread::init_hart(hartid);
   irq::init_hart();
   smp::bring_up_secondary_harts(root_data_cap, hartid);
 

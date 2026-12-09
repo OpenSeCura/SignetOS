@@ -17,36 +17,8 @@
 /*
  * early_trap.S - Machine Trap and Interrupt Vector
  *
- * Installed in `mtvecc` by `boot.S` step 8. Everything runs in M-mode and
- * nothing is delegated, so every exception and interrupt arrives here.
- *
- * Saves the interrupted context (all 31 general-purpose capability registers,
- * `mepcc`, and the floating-point registers) into a 912-byte `TrapFrame` on
- * the current hart's kernel stack
- * (`mscratchc`, or `csp` if in boot/host context) without clobbering any
- * register, then calls `__signetos_trap_dispatch`.
- *
- * An interrupt wakes this hart's interrupt handler thread (thread.hpp, THE
- * INTERRUPT HANDLER): the interrupted thread stays parked in that
- * `TrapFrame`, and the dispatcher resumes the handler thread from where it
- * waits, so it does not come back here. Synchronous faults go to the
- * faulting compartment's own fault handler (`compartment_error_handler`),
- * if it installed one, or unwind it. A fault handler runs on a narrowed
- * stack capability with `(ErrorState, mtval, mepc, mtval2, cap_table_rw)`
- * in `(ca0, a1, a2, a3, ca4)` (fault.hpp) and all other registers scrubbed.
- * On return the `TrapFrame` is reloaded from the ErrorState or unwound, per
- * the handler's verdict in `a0`, and `mret` executed.
- *
- * INTERRUPT MASKING (see `asm_macros.h`): the hardware clears `mstatus.MIE`
- * on entry. Just before entering a fault handler, step 3 sets `MIE` from the
- * frame's `handler_mie`: the faulting code's `MIE`, so an interrupt can be
- * taken on top of it and return into it. `unwind::resume` sets
- * `mstatus.MPIE` from the `mstatus` recorded in the frame it resumes, so the
- * final `mret` gives that context back exactly the `MIE` it had.
- *
- * NO MACROS: every register sequence is written out in place, as in
- * `switch.S`. Only the `TRAP_FRAME_*` offsets and `mstatus` bits come from
- * `asm_macros.h`.
+ * Installed in `mtvecc` by `boot.S`. Saves all GPRs, `mepcc`, and FP state
+ * into `mscratchc->spill`, then dispatches on `mscratchc->trap_stack`.
  */
 
 #include <signetos/asm_macros.h>
@@ -58,29 +30,22 @@
     .option norvc
 
 _early_trap_entry:
-    /*
-     * 1. Push a `TrapFrame` onto the current hart's kernel stack (`mscratchc`
-     *    or `csp`), saving all 31 GPRs and `mepcc`.
-     *
-     *    Nothing may be clobbered before it is saved, so the frame is carved
-     *    with two swaps: `ct0` <-> `mscratchc` (the interrupted `ct0` sits in
-     *    the CSR while `ct0` is the kernel SP), then `ct1` is saved and used
-     *    as scratch to swap the interrupted `ct0` back out, leaving
-     *    `mscratchc` exactly as it was (= frame + TRAP_FRAME_SIZE, which is
-     *    what `.Ltrap_restore` re-derives).
-     */
-    csrrw   ct0, mscratchc, ct0         /* ct0 = ksp, mscratchc = trapped ct0 */
-    caddi   ct0, ct0, -TRAP_FRAME_SIZE  /* ct0 = frame base */
-    csc     ct1,  80(ct0)               /* frame->t[1]; ct1 is scratch below */
-    caddi   ct1, ct0, TRAP_FRAME_SIZE   /* ct1 = original ksp */
-    csc     ct1, FRAME_LINK(ct0)        /* frame->prev_ksp */
-    csrrw   ct1, mscratchc, ct1         /* ct1 = trapped ct0, mscratchc = ksp */
-    csc     ct1,  64(ct0)               /* frame->t[0] = trapped ct0 */
+    /* 1. Spill all GPRs, `mepcc`, and FP regs into `mscratchc->spill`. */
+    csrrw   ct0, mscratchc, ct0         /* ct0 = Cpu*, mscratchc = trapped ct0 */
+    csc     ct1, CPU_SCRATCH(ct0)       /* stash trapped ct1 */
+    clc     ct1, CPU_SPILL(ct0)         /* ct1 = active spill TrapFrame* */
+    csc     ct2,  96(ct1)               /* spill->t[2]; ct2 is scratch below */
+    clc     ct2, CPU_SCRATCH(ct0)       /* ct2 = trapped ct1 */
+    csc     cnull, CPU_SCRATCH(ct0)     /* scrub scratch slot immediately */
+    csc     ct2,  80(ct1)               /* spill->t[1] = trapped ct1 */
+    csrrw   ct2, mscratchc, ct0         /* ct2 = trapped ct0, mscratchc = Cpu* */
+    csc     ct2,  64(ct1)               /* spill->t[0] = trapped ct0 */
+    cmv     ct0, ct1                    /* ct0 = active spill TrapFrame* */
+    csc     cnull, FRAME_LINK(ct0)      /* spill frame is not on ksp */
     csc     cra,   0(ct0)
     csc     csp,  16(ct0)
     csc     cgp,  32(ct0)
     csc     ctp, FRAME_TP(ct0)
-    csc     ct2,  96(ct0)
     csc     ct3, 112(ct0)
     csc     ct4, 128(ct0)
     csc     ct5, 144(ct0)
@@ -144,31 +109,24 @@ _early_trap_entry:
     fsd     ft11, TRAP_FRAME_F0 + 248(ct0)
     frcsr   t1
     sd      t1, TRAP_FRAME_FCSR(ct0)
-    cmv     csp, ct0
+    csrr    ct1, mscratchc
+    clc     csp, CPU_TRAP_STACK(ct1)    /* run C++ dispatch on per-hart trap stack */
 
     /*
-     * 2. Call `__signetos_trap_dispatch(mcause, mtval, mtval2, frame)`. An
-     *    interrupt handed to the interrupt handler thread does not come
-     *    back (the thread is resumed from there). Otherwise three outcomes
-     *    in `ca0`:
-     *      - a tagged `CT = 1` hardware sentry: enter it (step 3) — the
-     *        faulting compartment's fault handler;
-     *      - `nullptr`: handled in-kernel, resume the frame as it is;
-     *      - an untagged non-null sentinel: a fault nobody can handle — the
-     *        dispatcher has marked the frame and pointed `mscratchc` at it,
-     *        so go straight to step 4 with verdict 0 (`fault::UNWIND`), as
-     *        if a handler had returned it.
+     * 2. Call `__signetos_trap_dispatch(mcause, mtval, mtval2, spill)`. An
+     *    interrupt handed to the interrupt handler thread, or an unhandled
+     *    fault that unwinds immediately, does not come back. Otherwise:
+     *      - a tagged `CT = 1` hardware sentry in `ca0`: enter the faulting
+     *        compartment's fault handler (step 3; `deliver()` has pushed the
+     *        fault `TrapFrame` onto `cpu->ksp`);
+     *      - `nullptr`: handled in-kernel, restore from `cpu->spill` and `mret`.
      */
     csrr    a0, mcause
     csrr    a1, mtval
     csrr    a2, 0x34b                   /* 0x34b = mtval2 (CHERI fault info) */
-    cmv     ca3, csp                    /* ca3 = TrapFrame* */
+    cmv     ca3, ct0                    /* ca3 = spill TrapFrame* */
     cjal    cra, __signetos_trap_dispatch
-    gctag   t0, ca0
-    bnez    t0, .Ltrap_deliver
-    beqz    a0, .Ltrap_restore
-    li      a0, 0                       /* verdict = fault::UNWIND */
-    j       .Lhandler_returned
+    beqz    a0, .Ltrap_restore_spill
 
 .Ltrap_deliver:
 
@@ -182,12 +140,13 @@ _early_trap_entry:
      *    (what the faulting code left there; the ErrorState sits just above
      *    `csp`), and `mstatus.MIE` set from the frame's `handler_mie`.
      *
-     *    `MIE` is set last, after the CSRs have been read: from then on an
-     *    interrupt can be taken here, and it is an ordinary trap (`mscratchc`
-     *    points at this frame, so the new frame goes below it, and every
-     *    register set up here is saved and restored).
+     *    `deliver()` pushed the fault `TrapFrame` onto `cpu->ksp`; load it into
+     *    `csp` as a base pointer for the loads below before switching `csp` to
+     *    `handler_sp`.
      */
     cmv     ct0, ca0                    /* ct0 = handler CT = 1 sentry */
+    csrr    ct1, mscratchc
+    clc     csp, CPU_KSP(ct1)           /* csp = fault TrapFrame* on ksp */
     clc     ct3, TRAP_FRAME_HANDLER_SP(csp)
     mv      t4, t3                      /* up to the handler's csp */
     cjal    cra, __signetos_zero_stack  /* switch.S */
@@ -283,26 +242,37 @@ _early_trap_entry:
      */
     csrci   mstatus, MSTATUS_MIE
 .Lhandler_returned:
-    csrr    csp, mscratchc
+    csrr    ct0, mscratchc
+    clc     csp, CPU_TRAP_STACK(ct0)
     cjal    cra, __signetos_trap_return
     li      t0, UNWIND_RETURN_FRAME
     beq     a0, t0, .Lresume_return_frame
 
     /*
-     *    Resume a `TrapFrame`: the one just popped, directly below the kernel
-     *    SP, after zeroing the whole stack its handler was lent. Also the
-     *    switcher's way out when its unwind stops at a `TrapFrame` (switch.S,
-     *    `.Lresume_trap_frame`).
+     *    Resume a fault `TrapFrame`: the one just popped, directly below
+     *    `cpu->ksp`, after zeroing the whole stack its handler was lent.
      */
     .globl __signetos_resume_trap_frame
 __signetos_resume_trap_frame:
-    csrr    csp, mscratchc
+    csrr    ct0, mscratchc
+    clc     csp, CPU_KSP(ct0)
     caddi   csp, csp, -TRAP_FRAME_SIZE  /* csp = TrapFrame* to resume */
     clc     ct3, TRAP_FRAME_HANDLER_SP(csp)
     gcbase  t4, ct3
     gclen   t5, ct3
     add     t4, t4, t5
     cjal    cra, __signetos_zero_stack  /* switch.S */
+    j       .Ltrap_restore
+
+    /*
+     *    Resume the active spill frame (`cpu->spill`): used by in-kernel trap
+     *    returns, `thread::resume`, and refused `sys_thread_switch`/`sys_trap_wait`.
+     */
+    .globl __signetos_resume_spill
+__signetos_resume_spill:
+.Ltrap_restore_spill:
+    csrr    ct0, mscratchc
+    clc     csp, CPU_SPILL(ct0)
 
 .Ltrap_restore:
     /*
@@ -311,15 +281,9 @@ __signetos_resume_trap_frame:
      *    `mret` (`MIE := MPIE`, mode := MPP). The frame is not wiped: nothing
      *    reads a popped frame (switch.S, POPPED FRAMES ARE NOT WIPED).
      *
-     *    `MPP` must be forced back to M: every `mret` sets it to U, so if
-     *    the handler switched threads and the thread that ran meanwhile took
-     *    and returned from a trap of its own, `MPP` is stale by the time this
-     *    context resumes. Everything in SignetOS runs in M-mode, and no
-     *    `mret` may leave it.
-     *
-     *    The kernel SP is re-installed as `frame + TRAP_FRAME_SIZE` (every
-     *    frame is carved from `mscratchc`, so that is where it was), then
-     *    every register is reloaded with `csp`, the base, last.
+     *    `MPP` is forced back to M (every `mret` sets it to U) and registers
+     *    are reloaded from `csp` (either `cpu->spill` or a popped fault frame
+     *    on `cpu->ksp`), with `csp` last. `mscratchc` stays on `Cpu*`.
      */
     li      t0, MSTATUS_MPP
     csrs    mstatus, t0
@@ -360,8 +324,6 @@ __signetos_resume_trap_frame:
     fld     ft11, TRAP_FRAME_F0 + 248(csp)
     clc     ct0, TRAP_FRAME_MEPCC(csp)
     csrw    mepcc, ct0
-    caddi   ct0, csp, TRAP_FRAME_SIZE
-    csrw    mscratchc, ct0
     clc     cra,   0(csp)
     clc     cgp,  32(csp)
     clc     ctp, FRAME_TP(csp)

@@ -18,6 +18,8 @@
  * thread.cpp - SignetOS Thread Memory Quotas and Thread Execution State
  */
 
+#include <stddef.h>
+#include <signetos/asm_macros.h>
 #include <signetos/debug/inspect.hpp>
 #include <signetos/irq.hpp>
 #include <signetos/lock.hpp>
@@ -33,18 +35,10 @@
 #include <signetos/unwind.hpp>
 #include <signetos/vm.hpp>
 
-// The teardown pivots and the startup trampoline are in `kernel/switch.S`;
-// the two exits a resumed frame leaves through are the trap vector's and the
-// switcher's.
-extern "C" void __thread_exit_to_host(signetos::thread::ThreadState* t,
-                                      signetos::Capability host_frame);
-extern "C" [[noreturn]] void __thread_resume_on(
-    signetos::thread::ThreadState* next, signetos::Capability sp,
-    signetos::thread::ThreadState* dead);
-extern "C" [[noreturn]] void __thread_switch_to(
-    signetos::thread::ThreadState* next, signetos::Capability sp,
-    signetos::thread::ThreadState* prev);
+// The startup trampoline is in `kernel/switch.S`;
+// the resume exits are in `early_trap.S` and `switch.S`.
 extern "C" void __thread_start(void);
+extern "C" [[noreturn]] void __signetos_resume_spill(void);
 extern "C" [[noreturn]] void __signetos_resume_trap_frame(void);
 extern "C" [[noreturn]] void __signetos_resume_return_frame(void);
 
@@ -70,6 +64,10 @@ size_t s_live_threads = 0;
 // (`stdc`, 0x163, would carry a capability and is
 // S-mode only, but this QEMU traps on it.)
 struct alignas(16) Cpu {
+  Capability spill;           // +0:  active TrapFrame* (`t->spill` or `&host_spill`)
+  Capability ksp;             // +16: active thread's trusted stack cursor (null in host)
+  Capability trap_stack;      // +32: per-hart 16 KiB kernel stack top
+  Capability scratch;         // +48: 1-slot scratch for `ct1` on trap entry
   ThreadState* current;       // thread this hart is running; null in host context
   // This hart's interrupt handler (THE INTERRUPT HANDLER), held by this hart
   // from `install_handler` on; null if none, or once it has ended.
@@ -77,13 +75,24 @@ struct alignas(16) Cpu {
   // The thread the handler was woken for, still this hart's: non-null
   // exactly while the handler runs.
   ThreadState* interrupted;
-  Capability host_kernel_sp;  // this hart's parked host frame while a thread runs
   uint64_t hart_id;
   // Where in the handler's stack its `sys_trap_wait` wants the next
   // `irq::Event`; 0 before its first wait.
   uint64_t event_addr;
+  // Host context's own spill area (used while `current == nullptr`).
+  trap::TrapFrame host_spill;
 };
+static_assert(offsetof(Cpu, spill) == CPU_SPILL);
+static_assert(offsetof(Cpu, ksp) == CPU_KSP);
+static_assert(offsetof(Cpu, trap_stack) == CPU_TRAP_STACK);
+static_assert(offsetof(Cpu, scratch) == CPU_SCRATCH);
+static_assert(sizeof(Cpu) % 16 == 0);
 Cpu s_cpus[MAX_HARTS];
+
+Capability host_spill_cap(Cpu* c) {
+  return capability_set_bounds(
+      reinterpret_cast<Capability>(&c->host_spill), sizeof(trap::TrapFrame));
+}
 
 Cpu* cpu() {
   Capability id;
@@ -134,6 +143,7 @@ void teardown_thread(ThreadState* t) {
   t->entry_sentry = nullptr;
   t->initial_arg = nullptr;
   t->user_sp = nullptr;
+  t->spill = nullptr;
   t->kernel_sp = nullptr;
 
   // The quota pays for both until the sweep has reclaimed them, and is then
@@ -167,24 +177,43 @@ bool take(ThreadState* t) {
                                         old | FLAG_RUNNING | FLAG_STARTED,
                                         false, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED));
-  if (unwind::kind_at(t->kernel_sp) != unwind::KIND_TRAP_FRAME) {
+  if (!capability_is_valid(t->spill)) {
     release(t);
     return false;
   }
   return true;
 }
 
-// Runs `t`, which this hart has taken: resumes it from the frame it is parked
-// in, as a trap handler's return resumes its frame (`unwind::resume`, which is
-// also where a killed thread ends and where the frames of destroyed
-// compartments are skipped), with the MIE that frame records. Never returns.
+// Runs `t`, which this hart has taken, on this hart's `trap_stack`: installs
+// `t->spill` and `t->kernel_sp` into `Cpu`, checks for a deferred kill at root,
+// resumes `t->spill` directly if its parked `mepcc` is still valid, or unwinds
+// `t->kernel_sp` if the parked compartment was destroyed & swept. Never returns.
 [[noreturn]] void resume(ThreadState* t) {
   Cpu* c = cpu();
   fresh(t);
   c->current = t;
+  c->spill = t->spill;
+  c->ksp = t->kernel_sp;
   set_utidc(c->hart_id, t->tid);
-  set_kernel_sp(t->kernel_sp);
-  switch (unwind::resume(unwind::KIND_TRAP_FRAME, nullptr)) {
+
+  if (current_kill_pending() &&
+      unwind::kind_at(c->ksp) == unwind::KIND_NONE) {
+    debug::thread_ending("unwind", "killed");
+    exit(-1);
+    debug::panic("thread: a killed thread did not end");
+  }
+
+  auto* f = reinterpret_cast<trap::TrapFrame*>(t->spill);
+  if (capability_is_valid(f->mepcc)) {
+    if ((f->mstatus & MSTATUS_MPIE) != 0) {
+      __asm__ volatile("csrs mstatus, %0" : : "r"(MSTATUS_MPIE));
+    } else {
+      __asm__ volatile("csrc mstatus, %0" : : "r"(MSTATUS_MPIE));
+    }
+    __signetos_resume_spill();
+  }
+
+  switch (unwind::unwind(Status::CompartmentDestroyed, /*faulted=*/false)) {
     case unwind::KIND_TRAP_FRAME:
       __signetos_resume_trap_frame();
     case unwind::KIND_RETURN_FRAME:
@@ -192,16 +221,11 @@ bool take(ThreadState* t) {
     default:
       break;
   }
-  exit(-1);  // nothing left to resume: `unwind::resume` has said why
+  exit(-1);  // nothing left to resume: `unwind` has said why
   debug::panic("thread: a thread with nothing to resume did not end");
 }
 
 }  // namespace
-
-// `__thread_resume_on`'s way back in, on the stack it moved to (switch.S).
-extern "C" [[noreturn]] void __signetos_resume_thread(ThreadState* t) {
-  resume(t);
-}
 
 void init() {
   quota::init(s_quota_tree, OType::QuotaThreadMem);
@@ -213,10 +237,22 @@ void init_hart(uint64_t hartid) {
   if (hartid >= MAX_HARTS || !platform::hart_present(hartid)) {
     debug::panic("thread: hart id not in DTB or beyond MAX_HARTS");
   }
+  // `boot.S` placed this hart's 16 KiB kernel stack top in `mscratchc`.
+  Capability trap_stack = nullptr;
+  __asm__ volatile("csrr %0, mscratchc" : "=C"(trap_stack));
+
   Cpu* c = &s_cpus[hartid];
   *c = Cpu{};
+  c->spill = host_spill_cap(c);
+  c->ksp = nullptr;
+  c->trap_stack = trap_stack;
+  c->scratch = nullptr;
   c->hart_id = hartid;
   set_utidc(hartid, 0);
+
+  Capability cpu_cap =
+      capability_set_bounds(reinterpret_cast<Capability>(c), sizeof(Cpu));
+  __asm__ volatile("csrw mscratchc, %0" : : "C"(cpu_cap));
 }
 
 uint64_t this_hart() { return cpu()->hart_id; }
@@ -348,12 +384,19 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
     return fail_with(out_status, Status::BadStackSize);
   }
 
-  // Build the kernel return stack capability inside the back of `state_page`:
-  // bounded strictly to `[page_base + kstack_offset, page_base +
-  // THREAD_STATE_COST)` so an overflow on the kernel stack traps before
-  // touching `ThreadState` at the front of the allocation.
+  // Partition `state_page` into three CHERI-bounded, disjoint regions:
+  //   - `[0, sizeof(ThreadState))`: `ThreadState`
+  //   - `[sizeof(ThreadState), spill_end)`: dedicated interrupt/switch spill area
+  //   - `[kstack_offset, THREAD_STATE_COST)`: trusted stack (`ReturnFrame`s and
+  //     synchronous fault frames only)
   const uint64_t page_base = capability_get_base(state_page);
-  const size_t raw_kstack_bytes = THREAD_STATE_COST - sizeof(ThreadState);
+  const size_t spill_offset = sizeof(ThreadState);
+  Capability spill_cap =
+      capability_set_address(state_page, page_base + spill_offset);
+  spill_cap = capability_set_bounds(spill_cap, sizeof(trap::TrapFrame));
+
+  const size_t spill_end = spill_offset + sizeof(trap::TrapFrame);
+  const size_t raw_kstack_bytes = THREAD_STATE_COST - spill_end;
   const size_t align_mask =
       __builtin_cheri_representable_alignment_mask(raw_kstack_bytes);
   const size_t kstack_bytes = raw_kstack_bytes & align_mask;
@@ -364,14 +407,9 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   kstack_top = capability_set_bounds(kstack_top, kstack_bytes);
   kstack_top = capability_set_address(kstack_top, kstack_top_addr);
 
-  // Park the new thread at `__thread_start` (PARKED THREADS): a `TrapFrame`
-  // at the top of its kernel stack, which `mret` resumes masked, so starting
-  // it is the same path as resuming any other thread. Its `mepcc` is the
-  // kernel's own PCC, re-addressed. `t[2]` is the MIE its entry runs with:
-  // unmasked, unless it becomes an interrupt handler (`install_handler`).
-  Capability kernel_sp = capability_set_address(
-      kstack_top, kstack_top_addr - sizeof(trap::TrapFrame));
-  auto* frame = reinterpret_cast<trap::TrapFrame*>(kernel_sp);
+  // Park the new thread at `__thread_start` inside its dedicated spill area,
+  // leaving its trusted stack (`kstack_top`) completely empty.
+  auto* frame = reinterpret_cast<trap::TrapFrame*>(spill_cap);
   *frame = trap::TrapFrame{};
   frame->sp = user_sp;
   frame->gp = entry_table;
@@ -379,7 +417,6 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   frame->t[2] = reinterpret_cast<Capability>(
       static_cast<uintptr_t>(MSTATUS_MIE));
   frame->a[0] = initial_arg;
-  frame->prev_ksp = kstack_top;
   __asm__ volatile("auipcc %0, 0" : "=C"(frame->mepcc));
   frame->mepcc = capability_set_address(
       frame->mepcc,
@@ -397,7 +434,8 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   t->entry_sentry = entry_sentry;
   t->initial_arg = initial_arg;
   t->user_sp = user_sp;
-  t->kernel_sp = kernel_sp;
+  t->spill = spill_cap;
+  t->kernel_sp = kstack_top;
 
   // Seal the handle bounded strictly to `sizeof(ThreadState)`.
   Capability handle = capability_set_bounds(state_page, sizeof(ThreadState));
@@ -432,19 +470,11 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   return handle;
 }
 
-// The exit path's entry to teardown (`__thread_exit_to_host`, switch.S).
-extern "C" void __signetos_teardown_thread(ThreadState* t) {
-  teardown_thread(t);
-}
-
-// Releases `prev` after `__thread_switch_to` has pivoted off `prev`'s stack.
-extern "C" void __signetos_release_thread(ThreadState* t) { release(t); }
-
 extern "C" void __signetos_thread_dispatch(Capability thread_handle,
                                            trap::TrapFrame* saved_frame) {
   // A refused switch comes back here with the Status in the caller's `a0`,
   // and the assembly resumes the caller at once. A switch that is made never
-  // comes back: it leaves through `resume`.
+  // comes back: it leaves through `resume`, already on this hart's `trap_stack`.
   auto refuse = [&](Status s) {
     saved_frame->a[0] =
         reinterpret_cast<Capability>(static_cast<uintptr_t>(s));
@@ -468,26 +498,24 @@ extern "C" void __signetos_thread_dispatch(Capability thread_handle,
     return refuse(Status::InvalidCapability);
   }
 
-  // `saved_frame->prev_ksp` was written by `sys_thread_switch` at
-  // push (asm_macros.h, FRAME LINK).
-
   // What the outgoing context sees in `a0` when it is resumed: 0, i.e.
   // `Status::Ok`, never the handle it passed in.
   saved_frame->a[0] = nullptr;
 
-  // Park `prev` now, then pivot onto `t`'s kernel stack BEFORE releasing
-  // `prev->FLAG_RUNNING` so another hart cannot resume `prev` on our live
-  // stack frame.
+  // Save `prev`'s trusted stack cursor and release `prev`. Because we are
+  // already running on this hart's `trap_stack`, another hart may safely take
+  // `prev` immediately after `release(prev)`.
+  const uint64_t prev_tid = prev != nullptr ? prev->tid : 0;
   if (prev != nullptr) {
-    prev->kernel_sp = reinterpret_cast<Capability>(saved_frame);
-  } else {
-    c->host_kernel_sp = reinterpret_cast<Capability>(saved_frame);
+    prev->kernel_sp = c->ksp;
+    c->current = nullptr;
+    release(prev);
   }
 
   // Only once the switch is committed, so a refused handle never shows up
   // (TRACE_SWITCH=1 builds only).
-  debug::trace_switch(prev != nullptr ? prev->tid : 0, t->tid);
-  __thread_switch_to(t, t->kernel_sp, prev);
+  debug::trace_switch(prev_tid, t->tid);
+  resume(t);
 }
 
 // Where `sys_trap_wait`'s `event` points, if the kernel may write an
@@ -530,7 +558,7 @@ Status install_handler(Capability thread_handle) {
                                         false, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED));
   // Its entry runs masked, as the handler must (`create`, `__thread_start`).
-  reinterpret_cast<trap::TrapFrame*>(t->kernel_sp)->t[2] = nullptr;
+  reinterpret_cast<trap::TrapFrame*>(t->spill)->t[2] = nullptr;
   c->handler = t;
   c->event_addr = 0;
   return Status::Ok;
@@ -545,19 +573,17 @@ bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux) {
     return false;
   }
 
-  // Park `t` in `frame`, the trap's: its `mstatus` MPIE is the MIE `t`
-  // resumes with (PARKED THREADS). It stays this hart's (FLAG_RUNNING)
-  // until the handler's `sys_trap_wait`, which runs on the handler's stacks.
+  // `t`'s registers are already in `t->spill` (`frame`); record its `mstatus`
+  // (MPIE = the MIE `t` resumes with) and preserve its trusted stack cursor.
   __asm__ volatile("csrr %0, mstatus" : "=r"(frame->mstatus));
-  t->kernel_sp = reinterpret_cast<Capability>(frame);
+  t->kernel_sp = c->ksp;
   c->interrupted = t;
   if (c->event_addr != 0) {
     *reinterpret_cast<irq::Event*>(
         capability_set_address(h->stack_alloc, c->event_addr)) =
         irq::Event{cause, t->tid, aux};
   }
-  // Resumed from where it waits, with C++ on its own kernel stack.
-  __thread_resume_on(h, h->kernel_sp, nullptr);
+  resume(h);
 }
 
 extern "C" void __signetos_trap_wait(Capability next,
@@ -575,23 +601,23 @@ extern "C" void __signetos_trap_wait(Capability next,
     return;
   }
 
-  // Park the handler where the next interrupt resumes it, still this
-  // hart's, so nothing else can switch to it.
+  // Park the handler in its spill area where the next interrupt resumes it,
+  // still this hart's, so nothing else can switch to it.
   saved_frame->a[0] = nullptr;  // Status::Ok, when it is woken
-  h->kernel_sp = reinterpret_cast<Capability>(saved_frame);
+  h->kernel_sp = c->ksp;
   c->event_addr = addr;
   c->interrupted = nullptr;
 
   // The handler's choice if it can run (a live thread it may switch to:
   // Permit_Load, as for `sys_thread_switch`), otherwise the thread it was
-  // woken for. That one is released only if it is not chosen, and only now:
-  // this hart has been off its kernel stack since the handler was woken.
+  // woken for.
   ThreadState* n = unseal_thread(next);
   if (n == nullptr || !capability_has_perms(next, perms::Load) || !take(n)) {
     n = parked;
   } else {
+    const uint64_t parked_tid = parked->tid;
     release(parked);
-    debug::trace_switch(parked->tid, n->tid);
+    debug::trace_switch(parked_tid, n->tid);
   }
   resume(n);
 }
@@ -605,30 +631,32 @@ void exit(int exit_status) {
   t->exit_status = exit_status;
   t->flags = (t->flags & ~FLAG_RUNNING) | FLAG_EXITED;
   c->current = nullptr;
+  c->spill = host_spill_cap(c);
+  c->ksp = nullptr;
   set_utidc(c->hart_id, 0);
 
+  ThreadState* next = nullptr;
   // The interrupt handler ending (its entry returned, or it was unwound or
   // killed): this hart has none from now on, and carries on with the thread
-  // it was woken for. `t` is torn down once off its stacks.
+  // it was woken for.
   if (t == c->handler) {
-    ThreadState* parked = fresh(c->interrupted);
+    next = fresh(c->interrupted);
     c->handler = nullptr;
     c->interrupted = nullptr;
     c->event_addr = 0;
-    if (parked != nullptr) {
-      __thread_resume_on(parked, parked->kernel_sp, t);
-    }
   }
-
-  Capability host_sp = c->host_kernel_sp;
-  c->host_kernel_sp = nullptr;
-
-  auto* host_frame = reinterpret_cast<trap::TrapFrame*>(host_sp);
-  host_frame->a[0] = nullptr;  // Status::Ok (0)
-  set_kernel_sp(host_frame->prev_ksp);
-
-  __thread_exit_to_host(t, host_sp);
+  teardown_thread(t);
+  if (next != nullptr) {
+    resume(next);
+  }
+  c->host_spill.a[0] = nullptr;  // Status::Ok
+  __asm__ volatile("csrc mstatus, %0"
+                   :
+                   : "r"(static_cast<uint64_t>(MSTATUS_MPIE)));
+  __signetos_resume_spill();
 }
+
+extern "C" void __signetos_thread_exit(int status) { exit(status); }
 
 Status kill(Capability thread_handle) {
 
@@ -687,7 +715,7 @@ uint64_t state_on(uint64_t hart) {
              : 0;
 }
 
-Capability spare_stack() { return cpu()->host_kernel_sp; }
+Capability spare_stack() { return cpu()->trap_stack; }
 
 Capability current_entry_sentry() {
   ThreadState* t = cpu()->current;

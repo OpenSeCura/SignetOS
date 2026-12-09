@@ -41,6 +41,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <signetos/asm_macros.h>
 #include <signetos/hw/platform.hpp>
 #include <signetos/quota.hpp>
 #include <signetos/sentry.hpp>
@@ -53,20 +54,10 @@ namespace signetos::thread {
 using quota::QUOTA_NODE_COST;
 using quota::QUOTA_NODE_PAGES;
 
-// Tunable parameter controlling the per-thread kernel allocation size (in 4 KiB
-// pages). `ThreadState` (144 bytes) occupies the front of this allocation and
-// the remaining space (`THREAD_STATE_COST - sizeof(ThreadState)`) is the
-// thread's kernel stack. It holds frames only -- one `ReturnFrame` per call
-// in progress through the switcher, and `TrapFrame`s: one for each trap in
-// progress, and, while the thread is not running, the one it is parked in
-// (PARKED THREADS) -- plus the switcher's and trap dispatcher's own C++
-// helpers directly below the frame they manage. System call bodies do not
-// run here: they run on the caller's own stack, narrowed, like any other
-// callee (see sentry.hpp).
-//
-// The size sets how deep a thread's compartment calls can nest
-// (asm_macros.h, KERNEL-STACK ROOM): two pages allow sixteen. The cost is
-// billed to the thread's funding quota like the stack is.
+// Per-thread kernel allocation size (in 4 KiB pages): `ThreadState` (160 B),
+// dedicated interrupt/switch spill frame (`TrapFrame`, 912 B), and the disjoint
+// trusted stack (7120 B, holding only `ReturnFrame`s and synchronous fault
+// `TrapFrame`s — up to 13 nested compartment calls).
 constexpr size_t THREAD_STATE_PAGES = 2;
 constexpr uint64_t THREAD_STATE_COST = THREAD_STATE_PAGES * vm::PAGE_SIZE;
 
@@ -89,20 +80,13 @@ using signetos::status_name;
 // same node layout as the VM quota.
 using QuotaThreadMem = quota::QuotaNode;
 
-// PARKED THREADS
-//
-// A thread that is not running is parked in a `TrapFrame` on top of its
-// kernel stack, whatever stopped it: an interrupt (the frame the trap vector
-// pushed), `sys_thread_switch` or `sys_trap_wait` (which push one that
-// resumes just after the call), or nothing yet (`create` builds one that
-// starts at `__thread_start`).
-// So there is one way to resume a thread: the trap return path
-// (`unwind::resume`), which is also where a killed thread ends and where the
-// frames of destroyed compartments are skipped.
+// A parked thread's saved registers live strictly in its dedicated `t->spill`
+// frame (never on `t->kernel_sp`), whether stopped by an interrupt,
+// `sys_thread_switch`, `sys_trap_wait`, or freshly created (`__thread_start`).
 
-// Occupies the front of the thread's state pages; the remainder,
-// `[sizeof(ThreadState), THREAD_STATE_COST)`, is the thread's kernel return
-// stack.
+// Occupies the front of the thread's state pages (`[0, sizeof(ThreadState))`),
+// followed by its dedicated interrupt/switch spill frame (`t->spill`) and its
+// disjoint trusted stack (`t->kernel_sp`, `[kstack_offset, THREAD_STATE_COST)`).
 struct alignas(16) ThreadState {
   Capability self_page;      // writable kernel capability to this thread's page
   Capability funding_quota;  // sealed OTYPE_QUOTA_THREAD_MEM that paid
@@ -110,7 +94,8 @@ struct alignas(16) ThreadState {
   Capability entry_sentry;   // validated OType::EntryPoint (CT = 18)
   Capability initial_arg;    // initial value for ca0
   Capability user_sp;        // the entry's slice, at the top of the stack
-  Capability kernel_sp;      // the TrapFrame it is parked in (PARKED THREADS)
+  Capability spill;          // bounded TrapFrame* for interrupt/switch spilling
+  Capability kernel_sp;      // trusted stack cursor (ReturnFrames & fault frames)
 
   uint64_t tid;
   uint64_t total_billed;     // THREAD_STATE_COST + stack_bytes
@@ -118,12 +103,12 @@ struct alignas(16) ThreadState {
   int32_t exit_status;
 };
 
-static_assert(sizeof(ThreadState) == 144,
-              "ThreadState is 144 bytes (asm_macros.h, KERNEL-STACK ROOM)");
+static_assert(sizeof(ThreadState) == 160,
+              "ThreadState is 160 bytes");
 
 static_assert(sizeof(ThreadState) + sizeof(trap::TrapFrame) <= 2048,
-              "ThreadState must leave room in the allocation for the kernel "
-              "return stack");
+              "ThreadState and spill frame must leave room for the trusted "
+              "stack");
 
 // Kernel-wide initialisation, once, before any hart runs threads.
 void init();
@@ -207,11 +192,9 @@ Status kill(Capability thread_handle);
 // thread, Busy if this hart has one.
 Status install_handler(Capability thread_handle);
 
-// For the trap dispatcher, with the `TrapFrame` the trap vector has just
-// pushed: parks the running thread in it and resumes this hart's handler
-// with `(cause, the parked thread's id, aux)`. Returns false, with nothing
-// changed, if there is no handler waiting or no thread to park; otherwise
-// does not return.
+// Parks the running thread in its spill frame `frame` and resumes this hart's
+// interrupt handler with `(cause, tid, aux)`. Returns false if no handler is
+// waiting or no thread is running; otherwise does not return.
 bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux);
 
 // True if the thread running on this hart has been killed.
@@ -234,12 +217,8 @@ uint64_t current_state();
 // (smp.hpp, THE STOP): the registers that thread had are saved there.
 uint64_t state_on(uint64_t hart);
 
-// This hart's own kernel stack, from the frame the host is parked in
-// downwards, while a thread runs: free then, and never a page of the pool.
-// Null in host context, which is on it; and the host is still on it for a
-// moment after it has parked itself to switch to a thread, so a caller
-// looks where it is standing first. What checks pages runs here (revoke.hpp,
-// KERNEL LOADS).
+// This hart's 16 KiB kernel trap stack (never a page of the dynamic pool);
+// used by `revoke::check_slow` whenever not already standing on it.
 Capability spare_stack();
 
 // The thread running on this hart's entry point (`OType::EntryPoint`), its
@@ -248,17 +227,22 @@ Capability current_entry_sentry();
 Capability current_user_stack();
 Capability current_initial_sp();
 
-// Reads the current hart's active kernel stack capability from `mscratchc`
-// (the boot kernel stack when executing in host context).
+// Reads the current hart's active trusted stack capability from `mscratchc->ksp`.
 inline Capability current_kernel_sp() {
-  Capability ksp;
-  __asm__ volatile("csrr %0, mscratchc" : "=C"(ksp));
-  return ksp;
+  Capability cpu_cap;
+  __asm__ volatile("csrr %0, mscratchc" : "=C"(cpu_cap));
+  return *reinterpret_cast<const Capability*>(
+      capability_set_address(cpu_cap,
+                             capability_get_address(cpu_cap) + CPU_KSP));
 }
 
-// Updates the current hart's active kernel stack capability in `mscratchc`.
+// Updates the current hart's active trusted stack capability in `mscratchc->ksp`.
 inline void set_kernel_sp(Capability ksp) {
-  __asm__ volatile("csrw mscratchc, %0" : : "C"(ksp));
+  Capability cpu_cap;
+  __asm__ volatile("csrr %0, mscratchc" : "=C"(cpu_cap));
+  *reinterpret_cast<Capability*>(
+      capability_set_address(cpu_cap,
+                             capability_get_address(cpu_cap) + CPU_KSP)) = ksp;
 }
 
 // Bytes free on a kernel stack below `ksp` -- `mscratchc` itself or a frame

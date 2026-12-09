@@ -110,9 +110,10 @@ Kind kind_at(Capability ksp) {
   }
 }
 
-Kind resume(Kind expected_top, Capability value, uint64_t verdict) {
-  bool popped = false;
-  bool faulted = false;  // a fault frame was skipped on the way
+namespace {
+
+Kind resume_impl(Kind expected_top, bool popped, bool faulted,
+                 Capability value, uint64_t verdict) {
   for (;;) {
     const Capability ksp = thread::current_kernel_sp();
     const Kind kind = kind_at(ksp);
@@ -203,6 +204,20 @@ Kind resume(Kind expected_top, Capability value, uint64_t verdict) {
     value = reinterpret_cast<Capability>(
         static_cast<uintptr_t>(Status::CompartmentDestroyed));
   }
+}
+
+}  // namespace
+
+Kind resume(Kind expected_top, Capability value, uint64_t verdict) {
+  return resume_impl(expected_top, /*popped=*/false, /*faulted=*/false, value,
+                     verdict);
+}
+
+Kind unwind(Status status, bool faulted) {
+  return resume_impl(
+      KIND_NONE, /*popped=*/true, faulted,
+      reinterpret_cast<Capability>(static_cast<uintptr_t>(status)),
+      fault::UNWIND);
 }
 
 }  // namespace signetos::unwind

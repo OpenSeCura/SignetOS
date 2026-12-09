@@ -49,17 +49,12 @@
  *      refused call.
  *
  *   2. THREAD CONTEXT SWITCHER (`sys_thread_switch`, `sys_trap_wait`,
- *      `__thread_exit_to_host`, `__thread_resume_on`, `__thread_start`):
- *      Outgoing Thread (or Kernel Host) -> Incoming Thread.
- *      Parks the outgoing context in a `TrapFrame` on its kernel stack that
- *      resumes just after the call (thread.hpp, PARKED THREADS) and calls
- *      `__signetos_thread_dispatch` (or, for the interrupt handler's wait,
- *      `__signetos_trap_wait`), which resumes the incoming thread through
- *      the trap return path, as every parked thread is resumed.
- *      `sys_thread_switch` is a kernel entry like any other (reached through
- *      the switcher), except that it needs no user stack at all: its frame
- *      goes on the kernel stack and its C++ runs there. The host
- *      (`init::launch`) calls it directly.
+ *      `sys_thread_exit`, `__thread_start`):
+ *      Parks the outgoing context in `mscratchc->spill` (never on `t->ksp`)
+ *      and runs `__signetos_thread_dispatch` / `__signetos_trap_wait` on
+ *      `mscratchc->trap_stack`. `sys_thread_exit` pivots onto
+ *      `mscratchc->trap_stack` directly so `thread::exit` can tear down the
+ *      exiting thread's own stack and state page.
  *
  * INTERRUPT MASKING: see `asm_macros.h`. Every entry below masks first; the
  * caller's `MIE` is re-established only by the last few instructions before
@@ -112,11 +107,12 @@ sys_compartment_invoke:
      *    the headroom its callee may need on it.
      */
     csrrci  t2, mstatus, MSTATUS_MIE
-    csrr    ct0, mscratchc
+    csrr    ct3, mscratchc
+    clc     ct0, CPU_KSP(ct3)
     gctag   t1, ct0
     beqz    t1, .Lno_kernel_stack
     gcbase  t1, ct0
-    li      t3, RET_FRAME_MIN_FREE      /* too large for an `addi` */
+    li      t3, RET_FRAME_MIN_FREE
     add     t1, t1, t3
     bltu    t0, t1, .Lno_kernel_stack
 
@@ -167,35 +163,37 @@ sys_compartment_invoke:
     fsd     fs11, RET_FRAME_FS0 + 88(ct1)
     frcsr   t3
     sd      t3,  RET_FRAME_FCSR(ct1)
-    cmv     csp, ct1
 
     /*
      * 3. Resolve the target record (`ca0`), validate and narrow the caller's
-     *    stack in C++ (`__signetos_switcher_prepare(entry_point, frame)`).
+     *    stack in C++ (`__signetos_switcher_prepare(entry_point, frame)`),
+     *    running on the per-hart trap stack so no C++ ever touches `t->ksp`.
      *    On refusal (`a0 == 0`) the `Status` is already in `args[0]`: unwind
      *    the `ReturnFrame` and return it to the caller.
      */
-    cmv     ca1, csp                    /* ca1 = ReturnFrame* */
+    csrr    ct3, mscratchc
+    clc     csp, CPU_TRAP_STACK(ct3)
+    cmv     cs0, ct1                    /* cs0 = ReturnFrame* (caller's cs0 is saved) */
+    cmv     ca1, ct1                    /* ca1 = ReturnFrame* */
     cjal    cra, __signetos_switcher_prepare
-    cmv     ct1, csp                    /* ct1 = ReturnFrame* (if unwinding) */
+    cmv     ct1, cs0                    /* ct1 = ReturnFrame* */
     beqz    a0, .Lcomp_pop_frame
 
     /*
      * 4. Load the callee's environment. `ct0` = its `CT = 1` sentry, `ca0..ca4`
      *    = its five arguments, `cgp` = its table (null for the kernel). The
-     *    `ReturnFrame` is now the hart's kernel SP, so a trap from here on
-     *    nests correctly below it.
+     *    `ReturnFrame` is now in `cpu->ksp`.
      */
     cmv     ct0, ca0
-    ld      t1,  RET_FRAME_FLAGS(csp)
-    clc     ca0, RET_FRAME_ARG0(csp)
-    clc     ca1, RET_FRAME_ARG1(csp)
-    clc     ca2, RET_FRAME_ARG2(csp)
-    clc     ca3, RET_FRAME_ARG3(csp)
-    clc     ca4, RET_FRAME_ARG4(csp)
-    clc     cgp, RET_FRAME_CALLEE_GP(csp)
-    andi    t1, t1, ENTRY_TRUSTED
-    bnez    t1, .Lenter_kernel
+    ld      t2,  RET_FRAME_FLAGS(ct1)
+    clc     ca0, RET_FRAME_ARG0(ct1)
+    clc     ca1, RET_FRAME_ARG1(ct1)
+    clc     ca2, RET_FRAME_ARG2(ct1)
+    clc     ca3, RET_FRAME_ARG3(ct1)
+    clc     ca4, RET_FRAME_ARG4(ct1)
+    clc     cgp, RET_FRAME_CALLEE_GP(ct1)
+    andi    t2, t2, ENTRY_TRUSTED
+    bnez    t2, .Lenter_kernel
 
     /*
      * 4a. Compartment callee: zero everything below its `csp` (what the
@@ -203,13 +201,13 @@ sys_compartment_invoke:
      *     every other register, and jump (`cjalr` seals `.Lcomp_restore` into
      *     `cra` as a `CT = 2` return sentry).
      */
-    clc     ct3, RET_FRAME_CALLEE_SP(csp)
+    clc     ct3, RET_FRAME_CALLEE_SP(ct1)
     mv      t4, t3                      /* up to its csp */
     cjal    cra, __signetos_zero_stack
-    ld      t1,  RET_FRAME_MSTATUS(csp)
-    clc     csp, RET_FRAME_CALLEE_SP(csp)
-    andi    t1, t1, MSTATUS_MIE
-    beqz    t1, 1f
+    ld      t2,  RET_FRAME_MSTATUS(ct1)
+    clc     csp, RET_FRAME_CALLEE_SP(ct1)
+    andi    t2, t2, MSTATUS_MIE
+    beqz    t2, 1f
     csrsi   mstatus, MSTATUS_MIE
 1:
     /* Everything except ct0 (sentry), csp, cgp, ca0..ca4 and cra (set by cjalr). */
@@ -286,20 +284,22 @@ sys_compartment_invoke:
      *    (UNWIND_*), and that frame sits just below the new `mscratchc`.
      */
     csrci   mstatus, MSTATUS_MIE
-    csrr    csp, mscratchc
+    csrr    ct0, mscratchc
+    clc     csp, CPU_TRAP_STACK(ct0)
     cjal    cra, __signetos_switcher_return
     beqz    a0, .Lcomp_bad_return
     li      t0, UNWIND_TRAP_FRAME
     beq     a0, t0, .Lresume_trap_frame
 
     /*
-     *    Resume a `ReturnFrame`: the one just popped, directly below the
-     *    kernel SP. Also the trap vector's way out when its unwind stops at a
+     *    Resume a `ReturnFrame`: the one just popped, directly below
+     *    `cpu->ksp`. Also the trap vector's way out when its unwind stops at a
      *    `ReturnFrame` (early_trap.S step 4).
      */
     .globl __signetos_resume_return_frame
 __signetos_resume_return_frame:
-    csrr    ct1, mscratchc
+    csrr    ct0, mscratchc
+    clc     ct1, CPU_KSP(ct0)
     caddi   ct1, ct1, -RET_FRAME_SIZE   /* ct1 = ReturnFrame* to resume */
     /* Zero the whole slice the callee was lent (null for `thread_switch`). */
     clc     ct3, RET_FRAME_CALLEE_SP(ct1)
@@ -404,9 +404,11 @@ __signetos_resume_return_frame:
      *     they are: no kernel code computes in them.
      *     TODO: revisit
      */
-    clc     csp, RET_FRAME_CALLEE_SP(csp)
+    clc     csp, RET_FRAME_CALLEE_SP(ct1)
+    cmv     cs0, cnull
     cmv     cra, ct0                    /* as in 4a: no register keeps the sentry */
     cmv     ct0, cnull
+    cmv     ct1, cnull
     cjalr   cra, cra
     j       .Lcomp_restore
 
@@ -466,43 +468,24 @@ sys_trap_wait:
     .globl sys_thread_switch
     .type sys_thread_switch, @function
 sys_thread_switch:
-    /*
-     * 1. Mask interrupts (already masked when entered through the switcher;
-     *    the host runs masked), then park the caller like any other parked
-     *    thread (thread.hpp, PARKED THREADS): push a `TrapFrame` onto the
-     *    current kernel stack, save all 31 capability registers and the
-     *    floating-point ones, and have it
-     *    resume at `.Lswitch_resume`, just after this call, masked. `csp` is
-     *    whatever the caller handed over and is never used: the frame and the
-     *    C++ below both live on the kernel stack.
-     */
+    /* Mask interrupts and park the caller into `mscratchc->spill` to resume
+     * at `.Lswitch_resume`, masked. */
     csrci   mstatus, MSTATUS_MIE
     llc     ct2, __signetos_thread_dispatch
 .Lpark:
     /*
-     * Carve the frame from `mscratchc` without losing any register: swap
-     * `ct0` with `mscratchc` (caller's `ct0` is now in the CSR, `ct0` is the
-     * kernel SP), save `ct1` so it can serve as scratch, swap the caller's
-     * `ct0` back out through `ct1` and leave `mscratchc` exactly as it was
-     * (= frame + TRAP_FRAME_SIZE, the invariant `.Ltrap_restore` relies
-     * on). Same sequence as `_early_trap_entry` step 1 in `early_trap.S`.
+     * Synchronous call (from the switcher or host C++), so `ct0..ct6`,
+     * `ca1..ca7`, `ft0..ft11`, and `fa0..fa7` are caller-saved (and scrubbed
+     * by `.Lcomp_restore` before returning to user code). Save only the
+     * callee-saved registers into `mscratchc->spill`, then dispatch on
+     * `mscratchc->trap_stack`.
      */
-    csrrw   ct0, mscratchc, ct0         /* ct0 = ksp, mscratchc = caller's ct0 */
-    caddi   ct0, ct0, -TRAP_FRAME_SIZE  /* ct0 = frame base */
-    csc     ct1,  80(ct0)               /* frame->t[1]; ct1 is scratch below */
-    caddi   ct1, ct0, TRAP_FRAME_SIZE   /* ct1 = original ksp */
-    csc     ct1, FRAME_LINK(ct0)        /* frame->prev_ksp */
-    csrrw   ct1, mscratchc, ct1         /* ct1 = caller's ct0, mscratchc = ksp */
-    csc     ct1,  64(ct0)               /* frame->t[0] = caller's ct0 */
+    csrr    ct1, mscratchc              /* ct1 = Cpu* */
+    clc     ct0, CPU_SPILL(ct1)         /* ct0 = active spill TrapFrame* */
     csc     cra,   0(ct0)
     csc     csp,  16(ct0)
     csc     cgp,  32(ct0)
-    csc     ctp, FRAME_TP(ct0)
-    csc     ct2,  96(ct0)
-    csc     ct3, 112(ct0)
-    csc     ct4, 128(ct0)
-    csc     ct5, 144(ct0)
-    csc     ct6, 160(ct0)
+    csc     cnull, FRAME_LINK(ct0)      /* spill frame is not on ksp */
     csc     cs0, 176(ct0)
     csc     cs1, 192(ct0)
     csc     cs2, 208(ct0)
@@ -515,36 +498,11 @@ sys_thread_switch:
     csc     cs9, 320(ct0)
     csc     cs10, 336(ct0)
     csc     cs11, 352(ct0)
-    csc     ca0, 368(ct0)
-    csc     ca1, 384(ct0)
-    csc     ca2, 400(ct0)
-    csc     ca3, 416(ct0)
-    csc     ca4, 432(ct0)
-    csc     ca5, 448(ct0)
-    csc     ca6, 464(ct0)
-    csc     ca7, 480(ct0)
-    llc     ct1, .Lswitch_resume
-    csc     ct1, TRAP_FRAME_MEPCC(ct0)
-    /* The floating-point registers and `fcsr`, as the trap vector saves
-     * them: the frame is resumed the same way. */
-    fsd     ft0, TRAP_FRAME_F0 + 0(ct0)
-    fsd     ft1, TRAP_FRAME_F0 + 8(ct0)
-    fsd     ft2, TRAP_FRAME_F0 + 16(ct0)
-    fsd     ft3, TRAP_FRAME_F0 + 24(ct0)
-    fsd     ft4, TRAP_FRAME_F0 + 32(ct0)
-    fsd     ft5, TRAP_FRAME_F0 + 40(ct0)
-    fsd     ft6, TRAP_FRAME_F0 + 48(ct0)
-    fsd     ft7, TRAP_FRAME_F0 + 56(ct0)
+    csc     ctp, FRAME_TP(ct0)
+    llc     ct3, .Lswitch_resume
+    csc     ct3, TRAP_FRAME_MEPCC(ct0)
     fsd     fs0, TRAP_FRAME_F0 + 64(ct0)
     fsd     fs1, TRAP_FRAME_F0 + 72(ct0)
-    fsd     fa0, TRAP_FRAME_F0 + 80(ct0)
-    fsd     fa1, TRAP_FRAME_F0 + 88(ct0)
-    fsd     fa2, TRAP_FRAME_F0 + 96(ct0)
-    fsd     fa3, TRAP_FRAME_F0 + 104(ct0)
-    fsd     fa4, TRAP_FRAME_F0 + 112(ct0)
-    fsd     fa5, TRAP_FRAME_F0 + 120(ct0)
-    fsd     fa6, TRAP_FRAME_F0 + 128(ct0)
-    fsd     fa7, TRAP_FRAME_F0 + 136(ct0)
     fsd     fs2, TRAP_FRAME_F0 + 144(ct0)
     fsd     fs3, TRAP_FRAME_F0 + 152(ct0)
     fsd     fs4, TRAP_FRAME_F0 + 160(ct0)
@@ -555,29 +513,25 @@ sys_thread_switch:
     fsd     fs9, TRAP_FRAME_F0 + 200(ct0)
     fsd     fs10, TRAP_FRAME_F0 + 208(ct0)
     fsd     fs11, TRAP_FRAME_F0 + 216(ct0)
-    fsd     ft8, TRAP_FRAME_F0 + 224(ct0)
-    fsd     ft9, TRAP_FRAME_F0 + 232(ct0)
-    fsd     ft10, TRAP_FRAME_F0 + 240(ct0)
-    fsd     ft11, TRAP_FRAME_F0 + 248(ct0)
-    frcsr   t1
-    sd      t1, TRAP_FRAME_FCSR(ct0)
+    frcsr   t3
+    sd      t3, TRAP_FRAME_FCSR(ct0)
     csc     cnull, TRAP_FRAME_HANDLER_SP(ct0) /* no handler stack to zero */
     sd      zero, TRAP_FRAME_MSTATUS(ct0)     /* MPIE = 0: resumes masked */
     sd      zero, TRAP_FRAME_FLAGS(ct0)
 
     /*
-     * 2. Call the C++ in `ct2` with `(ca0, saved_frame, ca1)`. A switch that
-     *    is made leaves from there, through the trap return path; it comes
-     *    back only to refuse, with the `Status` in the frame's `a0`, and then
-     *    this frame is resumed at once, masked.
+     * 2. Call the C++ in `ct2` with `(ca0, saved_frame, ca1)` on the per-hart
+     *    trap stack. A switch that is made leaves from there; it comes back
+     *    only to refuse, with the `Status` in `saved_frame->a[0]`, and then
+     *    this spill frame is resumed at once, masked.
      */
-    cmv     csp, ct0
+    clc     csp, CPU_TRAP_STACK(ct1)
     cmv     ca2, ca1
     cmv     ca1, ct0
     cjalr   cra, ct2
     li      t0, MSTATUS_MPIE
     csrc    mstatus, t0
-    j       __signetos_resume_trap_frame
+    j       __signetos_resume_spill
 
 .Lswitch_resume:
     /*
@@ -590,66 +544,22 @@ sys_thread_switch:
     .size sys_thread_switch, . - sys_thread_switch
 
     /*
-     * `__thread_exit_to_host(ThreadState* t, Capability host_frame)`
-     * Pivots `csp` onto the host's frame (`ca1`) BEFORE
-     * `__signetos_teardown_thread` frees the dying thread's `state_page` and
-     * stack, then resumes the host from that frame, masked: the host parked
-     * there in `sys_thread_switch`, and `mscratchc` is already just above it.
+     * `sys_thread_exit(int status)`
+     * Masks interrupts and pivots `csp` onto this hart's `trap_stack` before
+     * calling `__signetos_thread_exit` (`thread::exit`), so tearing down the
+     * thread's user stack and `state_page` never frees the stack we are
+     * running on.
      */
     .align 4
-    .globl __thread_exit_to_host
-    .type __thread_exit_to_host, @function
-__thread_exit_to_host:
-    cmv     csp, ca1
-    cjal    cra, __signetos_teardown_thread
-    li      t0, MSTATUS_MPIE
-    csrc    mstatus, t0
-    j       __signetos_resume_trap_frame
-    .size __thread_exit_to_host, . - __thread_exit_to_host
-
-    /*
-     * `__thread_resume_on(ThreadState* next, Capability sp, ThreadState* dead)`
-     * Pivots `csp` onto `sp` -- free kernel stack below the frame `next` is
-     * parked in -- tears `dead` down if it is not null, then resumes `next`
-     * (`__signetos_resume_thread`). The interrupt path uses it to resume the
-     * handler on the handler's own kernel stack, and a handler that ends to
-     * resume the thread it was woken for before its own stacks are freed.
-     */
-    .align 4
-    .globl __thread_resume_on
-    .type __thread_resume_on, @function
-__thread_resume_on:
-    cmv     csp, ca1
-    cmv     cs0, ca0                    /* `next`; nothing returns here */
-    beqz    a2, 1f
-    cmv     ca0, ca2
-    cjal    cra, __signetos_teardown_thread
-1:
-    cmv     ca0, cs0
-    cjal    cra, __signetos_resume_thread
+    .globl sys_thread_exit
+    .type sys_thread_exit, @function
+sys_thread_exit:
+    csrci   mstatus, MSTATUS_MIE
+    csrr    ct0, mscratchc
+    clc     csp, CPU_TRAP_STACK(ct0)
+    cjal    cra, __signetos_thread_exit
     unimp
-    .size __thread_resume_on, . - __thread_resume_on
-
-    /*
-     * `__thread_switch_to(ThreadState* next, Capability sp, ThreadState* prev)`
-     * Pivots `csp` onto `next`'s kernel stack (`sp`) BEFORE releasing `prev`'s
-     * `FLAG_RUNNING` bit, so another hart cannot take `prev` and overwrite this
-     * hart's live stack frame.
-     */
-    .align 4
-    .globl __thread_switch_to
-    .type __thread_switch_to, @function
-__thread_switch_to:
-    cmv     csp, ca1
-    cmv     cs0, ca0
-    beqz    a2, 1f
-    cmv     ca0, ca2
-    cjal    cra, __signetos_release_thread
-1:
-    cmv     ca0, cs0
-    cjal    cra, __signetos_resume_thread
-    unimp
-    .size __thread_switch_to, . - __thread_switch_to
+    .size sys_thread_exit, . - sys_thread_exit
 
     /*
      * `__thread_start`
@@ -658,7 +568,7 @@ __thread_switch_to:
      * `csp` = `user_sp`, `t2` = the `MIE` its entry runs with: set for an
      * ordinary thread, clear for an interrupt handler
      * (`thread::install_handler`). If the entry ever returns, the thread
-     * ends: `thread::exit` runs on the thread's own kernel stack (the user
+     * ends: `sys_thread_exit` pivots onto the per-hart trap stack (the user
      * stack is whatever the entry left behind).
      *
      * The entry sentry was resolved when the thread was created. If its
@@ -681,12 +591,10 @@ __thread_start:
     cmv     ct0, cnull
     cjalr   cra, cra
     csrci   mstatus, MSTATUS_MIE
-    csrr    csp, mscratchc
     li      a0, 0
     cjal    cra, sys_thread_exit
     unimp
 1:
-    csrr    csp, mscratchc
     li      a0, -1
     cjal    cra, sys_thread_exit
     unimp
