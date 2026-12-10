@@ -564,7 +564,8 @@ Status install_handler(Capability thread_handle) {
   return Status::Ok;
 }
 
-bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux) {
+bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux,
+                  uint64_t aux2) {
   Cpu* c = cpu();
   ThreadState* h = fresh(c->handler);
   ThreadState* t = c->current;
@@ -581,7 +582,7 @@ bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux) {
   if (c->event_addr != 0) {
     *reinterpret_cast<irq::Event*>(
         capability_set_address(h->stack_alloc, c->event_addr)) =
-        irq::Event{cause, t->tid, aux};
+        irq::Event{cause, t->tid, aux, aux2};
   }
   resume(h);
 }

@@ -93,18 +93,16 @@ namespace signetos::irq {
 using trap::IRQ_M_EXT;
 using trap::IRQ_M_SOFT;
 using trap::IRQ_M_TIMER;
-using trap::PAGE_WAIT;
+using trap::TRAP_FUTEX;
 
 // Period of the kernel tick.
 constexpr uint64_t TICK_US = 10'000;
 
-// What the handler is woken with, written to the `Event` it passed to
-// `sys_trap_wait`: the cause (IRQ_M_TIMER, IRQ_M_EXT or PAGE_WAIT), the id of
-// the thread it interrupted, and for PAGE_WAIT the pager's id (0: none).
 struct Event {
   uint64_t cause;
   uint64_t tid;
   uint64_t aux;
+  uint64_t aux2;
 };
 
 // Per-hart initialisation: turns on this hart's poke bit, turns its timer

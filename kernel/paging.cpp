@@ -26,8 +26,10 @@
 #include <signetos/debug/report.hpp>
 #include <signetos/frame.hpp>
 #include <signetos/lock.hpp>
+#include <signetos/quota.hpp>
 #include <signetos/revoke.hpp>
 #include <signetos/sealing.hpp>
+#include <signetos/syscall.hpp>
 #include <signetos/vm.hpp>
 #include <signetos/vm_pages.hpp>
 #if defined(SIGNETOS_SWAP_HASH)
@@ -41,55 +43,43 @@ namespace {
 
 constexpr size_t CAPS_PER_PAGE = PAGE_SIZE / sizeof(Capability);
 constexpr size_t TAG_BYTES = CAPS_PER_PAGE / 8;
+constexpr size_t MAX_PENDING_FAULTS = 64;
+constexpr uint8_t MAX_JOB_RETRIES = 3;
 
-// The pages brought in last, which the clock passes over: as many as one
-// instruction can touch, rounded up.
-constexpr size_t RECENT = 4;
-
-// What the kernel keeps beside each slot that holds a page (CAPABILITIES).
 struct SlotInfo {
-  uint8_t tags[TAG_BYTES];  // a bit per granule that held a capability
+  uint8_t tags[TAG_BYTES];
 #if defined(SIGNETOS_SWAP_HASH)
   uint8_t digest[blake2b::DIGEST_BYTES];
 #endif
 };
 
-// The job handed out to the pager (THE PAGER), until it says it is done.
 enum : uint64_t { JOB_NONE, JOB_IN, JOB_OUT, JOB_CHECK };
 struct Job {
-  uint64_t op;     // JOB_*
-  uint64_t slot;   // the slot read or written
-  uint64_t va;     // JOB_IN, JOB_OUT: the page
-  uint64_t frame;  // JOB_IN: the frame it comes in on
-};
-
-// A thread waiting for a page (FAULTS), until the pager wakes it. tid 0:
-// unused. More waiters than this are not noted: each wakes when the block
-// it was put in times out, and tries again.
-constexpr size_t MAX_WAITERS = 32;
-struct Waiter {
+  uint64_t op;
+  uint64_t slot;
   uint64_t va;
-  uint64_t tid;
+  uint64_t frame;
+  uint8_t retries;
+  bool reclaimed;
 };
 
 struct Paging {
-  SlotInfo* slots;      // one per slot (SWAP)
-  uint64_t* slot_used;  // a bit per slot: it holds a page
-  uint64_t slot_hint;   // where the search for a free one starts
-  Capability scratch;   // a page of the kernel's, where a check's copy goes
-  uint64_t hand;        // the page the clock looks at next
-  uint64_t recent[RECENT];
-  size_t recent_next;
-  bool refill;          // FRAMES: pages go out until `high` frames are free
-  Waiter waiters[MAX_WAITERS];
-  uint64_t pager;       // the pager's tid, once it has asked for a job
+  SlotInfo* slots;
+  uint64_t* slot_used;
+  uint64_t slot_hint;
+  Capability scratch;
+  PagerFutex* futex;
+  size_t next_frame_to_check;
+  bool refill;
+  uint64_t pending_va[MAX_PENDING_FAULTS];
+  size_t pending_count;
   Job job;
-  uint64_t check_next;  // the slot the checks look at next; none: the count
+  uint64_t check_next;
 #if defined(SIGNETOS_PAGE_TEST)
-  uint64_t evict_next;  // PAGE_TEST_EVICT: the pages still to send out
+  uint64_t evict_next;
   uint64_t evict_end;
 #endif
-  uint64_t reads, writes, checks, digest_errors;  // PAGE_TEST_*
+  uint64_t reads, writes, checks, digest_errors;
 };
 Paging s_paging;
 
@@ -109,16 +99,33 @@ constexpr uint64_t CT_MASK = 0x1F;
 
 bool in_pool(uint64_t va) { return va >= DYNAMIC_BASE && va < BITMAP_BASE; }
 
-// What `page_next` returns for a job (vm.hpp, THE PAGER).
-uint64_t request(uint64_t slot_or_tid, uint64_t op) {
-  return (slot_or_tid << PAGE_SLOT_SHIFT) | op;
+uint64_t request(uint64_t slot, uint64_t op) {
+  return (slot << PAGE_SLOT_SHIFT) | op;
 }
 
-volatile uint64_t* frame_words(uint64_t pa) {
-  return reinterpret_cast<volatile uint64_t*>(phys_view(pa, PAGE_SIZE));
+uint64_t futex_slot_for(uint64_t va) {
+  return (va >> PAGE_SHIFT) % PAGE_FUTEX_SLOTS;
 }
-volatile Capability* frame_caps(uint64_t pa) {
-  return reinterpret_cast<volatile Capability*>(phys_view(pa, PAGE_SIZE));
+uint64_t page_ready_va(uint64_t va) {
+  return capability_get_address(&s_paging.futex->page_ready[futex_slot_for(va)]);
+}
+uint64_t pager_work_va() {
+  return capability_get_address(&s_paging.futex->pager_work);
+}
+void notify_pager_work_locked() {
+  __atomic_fetch_add(&s_paging.futex->pager_work, 1ULL, __ATOMIC_RELEASE);
+}
+uint64_t notify_page_ready_locked(uint64_t va) {
+  const uint64_t slot = futex_slot_for(va);
+  __atomic_fetch_add(&s_paging.futex->page_ready[slot], 1ULL, __ATOMIC_RELEASE);
+  return slot;
+}
+
+uint64_t* frame_words(uint64_t pa) {
+  return reinterpret_cast<uint64_t*>(phys_view(pa, PAGE_SIZE));
+}
+Capability* frame_caps(uint64_t pa) {
+  return reinterpret_cast<Capability*>(phys_view(pa, PAGE_SIZE));
 }
 
 bool has_tag(const SlotInfo& info, size_t i) {
@@ -151,23 +158,27 @@ void set_slot_in_use(uint64_t slot, bool on) {
   word = on ? (word | bit) : (word & ~bit);
 }
 
-// A free slot, which now holds a page. A page with a frame to lose always
-// finds one: no more pageable pages are in use than there are slots (vm.hpp,
-// SWAP), and every slot in use holds a page that has no frame.
 uint64_t take_slot_locked() {
   const uint64_t count = slot_count();
-  for (uint64_t looked = 0; looked < count; ++looked) {
-    const uint64_t slot = (s_paging.slot_hint + looked) % count;
-    if (!slot_in_use(slot)) {
+  const size_t words = (count + 63) / 64;
+  const size_t start = (s_paging.slot_hint % count) / 64;
+  for (size_t step = 0; step < words; ++step) {
+    const size_t w = (start + step) % words;
+    const uint64_t free_bits = ~s_paging.slot_used[w];
+    if (free_bits == 0) {
+      continue;
+    }
+    const uint64_t slot = (static_cast<uint64_t>(w) * 64) +
+                          static_cast<uint64_t>(__builtin_ctzll(free_bits));
+    if (slot < count) {
       set_slot_in_use(slot, true);
-      s_paging.slot_hint = slot + 1;
+      s_paging.slot_hint = (slot + 1 < count) ? slot + 1 : 0;
       return slot;
     }
   }
   debug::panic("paging: more pageable pages than slots of swap");
 }
 
-// `slot` holds a page no more.
 void free_slot_locked(uint64_t slot) {
   if (slot >= slot_count() || !slot_in_use(slot)) {
     debug::panic("paging: a slot freed that holds no page");
@@ -176,28 +187,32 @@ void free_slot_locked(uint64_t slot) {
 }
 
 #if defined(SIGNETOS_SWAP_HASH)
-// DIGESTS: of a page's bytes, never of `blk`'s buffer, which it could change
-// while they are hashed.
-void digest_page(const volatile uint64_t* w, uint8_t* out) {
-  blake2b::hash256(const_cast<const uint64_t*>(w), PAGE_SIZE, out);
+void digest_save(SlotInfo& info, const uint64_t* w) {
+  blake2b::hash256(w, PAGE_SIZE, info.digest);
 }
-bool digest_matches(const SlotInfo& info, const volatile uint64_t* w) {
+
+bool digest_matches(const SlotInfo& info, const uint64_t* w) {
   uint8_t now[blake2b::DIGEST_BYTES];
-  digest_page(w, now);
+  blake2b::hash256(w, PAGE_SIZE, now);
   uint8_t differ = 0;
   for (size_t i = 0; i < blake2b::DIGEST_BYTES; ++i) {
     differ = static_cast<uint8_t>(differ | (now[i] ^ info.digest[i]));
   }
   return differ == 0;
 }
+#else
+inline void digest_save(SlotInfo&, const uint64_t*) {}
+inline bool digest_matches(const SlotInfo&, const uint64_t*) { return true; }
 #endif
 
-// Builds again the capability whose bits, without their tag, are the 16
-// bytes at `w` (as two words) and `c` (as a capability slot): from the root,
-// unsealed, then sealed as it was -- CT 1 through seal_entry, the only way a
-// call sentry is made, a kernel type with its authority. It stays plain bytes
-// if it is revoked (revoke.hpp, THE BASE RULE), if it is local (pageable
-// memory never holds one), or if what comes out is not exactly what went out.
+void copy_out_frame(uint64_t pa, Capability buf) {
+  const uint64_t* w = frame_words(pa);
+  auto* to = reinterpret_cast<volatile uint64_t*>(buf);
+  for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
+    to[i] = w[i];
+  }
+}
+
 void rebuild_locked(volatile uint64_t* w, volatile Capability* c) {
   const uint64_t lo = w[0];
   const uint64_t hi = w[1];
@@ -207,14 +222,21 @@ void rebuild_locked(volatile uint64_t* w, volatile Capability* c) {
     return;
   }
   const uint64_t ct = (hi >> s_ct_shift) & CT_MASK;
+  if (ct == static_cast<uint64_t>(OType::Sentry)) {
+    alignas(16) const Capability gate =
+        syscall::gate(syscall::Id::compartment_invoke);
+    const auto* gw = reinterpret_cast<const uint64_t*>(&gate);
+    if (lo == gw[0] && hi == gw[1]) {
+      *c = gate;
+      return;
+    }
+  }
   w[1] = hi & ~(CT_MASK << s_ct_shift);
   const Capability open = *c;
   Capability built = __builtin_cheri_cap_build(s_retag_root, (__uintcap_t)open);
   if (ct == static_cast<uint64_t>(OType::Sentry)) {
     built = sealing::seal_entry(built);
   } else if (ct != 0) {
-    // Null for the types below kOTypeMin, which no page can hold. Uses the
-    // seal-only root so the kernel never retains Unseal on user object types.
     Capability auth = nullptr;
     if (ct >= kOTypeMin && ct <= kOTypeMax && capability_is_valid(s_seal_root)) {
       auth = capability_set_bounds(capability_set_address(s_seal_root, ct), 1);
@@ -223,19 +245,15 @@ void rebuild_locked(volatile uint64_t* w, volatile Capability* c) {
   }
   *c = built;
   if (!capability_is_valid(*c) || w[0] != lo || w[1] != hi) {
-    w[0] = lo;  // not what went out: plain bytes again
+    w[0] = lo;
     w[1] = hi;
   }
 }
 
-// Makes page `va`, which is Fresh or Swapped, resident on frame `pa`: zeroed
-// if it is Fresh; if it is Swapped, `src` copied in, checked against its
-// digest, its capabilities built again, and its slot freed. False, with the
-// page as it was, if the copy is not the page that went out.
 bool bring_in_locked(uint64_t va, uint64_t pa, Capability src) {
   const uint64_t e = entry_locked(va);
   const bool swapped = pte_kind(e) == pte::KindSwapped;
-  volatile uint64_t* w = frame_words(pa);
+  uint64_t* w = frame_words(pa);
   if (!swapped) {
     for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
       w[i] = 0;
@@ -246,97 +264,80 @@ bool bring_in_locked(uint64_t va, uint64_t pa, Capability src) {
       w[i] = from[i];
     }
     const SlotInfo& info = s_paging.slots[pte_slot(e)];
-#if defined(SIGNETOS_SWAP_HASH)
     if (!digest_matches(info, w)) {
       s_paging.digest_errors += 1;
       return false;
     }
-#endif
+    volatile uint64_t* vw = w;
     volatile Capability* c = frame_caps(pa);
     for (size_t i = 0; i < CAPS_PER_PAGE; ++i) {
       if (has_tag(info, i)) {
-        rebuild_locked(&w[2 * i], &c[i]);
+        rebuild_locked(&vw[2 * i], &c[i]);
       }
     }
     s_paging.reads += 1;
   }
   give_frame_locked(va, pa);
-  __asm__ volatile("fence.i" ::: "memory");  // it may be code
+  __asm__ volatile("fence.i" ::: "memory");
   if (swapped) {
     free_slot_locked(pte_slot(e));
   }
-  s_paging.recent[s_paging.recent_next] = va;
-  s_paging.recent_next = (s_paging.recent_next + 1) % RECENT;
   return true;
 }
 
-bool is_recent(uint64_t va) {
-  for (const uint64_t r : s_paging.recent) {
-    if (r == va) {
-      return true;
+uint64_t pick_victim_locked() {
+  const size_t total = frame::pool_pages();
+  for (size_t checked = 0; checked < 2 * total; ++checked) {
+    const size_t idx = s_paging.next_frame_to_check;
+    s_paging.next_frame_to_check = (idx + 1 == total) ? 0 : idx + 1;
+    const uint64_t va = frame::owner_at(idx);
+    if (va == 0) {
+      continue;
     }
-  }
-  return false;
-}
-
-// The clock: the page that goes out next to free a frame, or 0 if none may.
-// It is the first from the hand on, once round the pool, that is pageable
-// memory with a frame and not one of the last brought in. The hand stays on
-// it until it goes.
-uint64_t victim_locked() {
-  // From the hand to the top of the pool, then all of it from the bottom.
-  for (int pass = 0; pass < 2; ++pass) {
-    for (uint64_t va = next_resident_pageable_locked(s_paging.hand); va != 0;
-         va = next_resident_pageable_locked(va + PAGE_SIZE)) {
-      if (!is_recent(va)) {
-        s_paging.hand = va;
-        return va;
-      }
+    const uint64_t e = entry_locked(va);
+    if (!pte_resident(e)) {
+      continue;
     }
-    s_paging.hand = DYNAMIC_BASE;
+    if ((e & pte::Quarantined) != 0) {
+      return va;
+    }
+    if (test_and_clear_accessed_locked(va)) {
+      continue;
+    }
+    return va;
   }
   return 0;
 }
 
-// Sends `va`, a resident page of pageable memory, out: its frame is taken
-// away, copied into `buf`, and freed at once, and its tag bitmap and digest
-// are kept beside the slot it is given. The write of `buf` to the slot is
-// then the job in hand. A stale page is checked first (REVOCATION): what
-// goes out while a sweep runs is checked already.
 void send_out_locked(uint64_t va, Capability buf) {
   check_page_locked(va);
   const uint64_t slot = take_slot_locked();
   const uint64_t pa = take_frame_locked(va, slot);
-  const volatile uint64_t* w = frame_words(pa);
-  const volatile Capability* c = frame_caps(pa);
-  auto* to = reinterpret_cast<volatile uint64_t*>(buf);
-  for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
-    to[i] = w[i];
-  }
+  copy_out_frame(pa, buf);
+  const uint64_t* w = frame_words(pa);
+  const Capability* c = frame_caps(pa);
   SlotInfo& info = s_paging.slots[slot];
-  for (size_t i = 0; i < CAPS_PER_PAGE; ++i) {
-    const uint8_t m = static_cast<uint8_t>(1u << (i % 8));
-    info.tags[i / 8] = capability_is_valid(c[i])
-                           ? static_cast<uint8_t>(info.tags[i / 8] | m)
-                           : static_cast<uint8_t>(info.tags[i / 8] & ~m);
+  for (size_t b = 0; b < TAG_BYTES; ++b) {
+    uint8_t bits = 0;
+    for (size_t k = 0; k < 8; ++k) {
+      if (capability_is_valid(c[(b * 8) + k])) {
+        bits = static_cast<uint8_t>(bits | (1u << k));
+      }
+    }
+    info.tags[b] = bits;
   }
-#if defined(SIGNETOS_SWAP_HASH)
-  digest_page(w, info.digest);
-#endif
-  frame::free(pa, 1);
-  s_paging.writes += 1;
-  s_paging.job = Job{JOB_OUT, slot, va, 0};
+  digest_save(info, w);
+  s_paging.job = Job{JOB_OUT, slot, va, pa, 0, false};
 }
 
 // Frees a frame by sending out the page the clock picks. False if no page
 // may go.
 bool free_a_frame_locked(Capability buf) {
-  const uint64_t va = victim_locked();
+  const uint64_t va = pick_victim_locked();
   if (va == 0) {
     return false;
   }
   send_out_locked(va, buf);
-  s_paging.hand = va + PAGE_SIZE;
   return true;
 }
 
@@ -358,65 +359,70 @@ uint64_t next_check_locked(uint64_t from) {
   return slot_count();
 }
 
-// Notes thread `tid` as waiting for page `va` (FAULTS).
-void add_waiter_locked(uint64_t va, uint64_t tid) {
-  Waiter* unused = nullptr;
-  for (Waiter& w : s_paging.waiters) {
-    if (w.tid == tid) {
-      w.va = va;
+void enqueue_fault_locked(uint64_t va) {
+  for (size_t i = 0; i < s_paging.pending_count; ++i) {
+    if (s_paging.pending_va[i] == va) {
       return;
     }
-    if (w.tid == 0 && unused == nullptr) {
-      unused = &w;
-    }
   }
-  if (unused != nullptr) {
-    *unused = Waiter{va, tid};
+  if (s_paging.pending_count < MAX_PENDING_FAULTS) {
+    s_paging.pending_va[s_paging.pending_count++] = va;
   }
 }
 
-// THE PAGER: the job to do next, most urgent first.
+void pop_fault_locked(size_t idx) {
+  for (size_t i = idx + 1; i < s_paging.pending_count; ++i) {
+    s_paging.pending_va[i - 1] = s_paging.pending_va[i];
+  }
+  s_paging.pending_count -= 1;
+}
+
+void remove_fault_va_locked(uint64_t va) {
+  for (size_t i = 0; i < s_paging.pending_count; ++i) {
+    if (s_paging.pending_va[i] == va) {
+      pop_fault_locked(i);
+      return;
+    }
+  }
+}
+
 uint64_t next_job_locked(Capability buf) {
   Job& j = s_paging.job;
-  if (j.op != JOB_NONE) {  // not done yet: the same again
+  if (j.op != JOB_NONE) {
+    if (j.op == JOB_OUT) {
+      copy_out_frame(j.frame, buf);
+    }
     return request(j.slot, j.op == JOB_OUT ? PAGE_WRITE : PAGE_READ);
   }
 
-  // FAULTS. A thread whose page is in, or gone, is woken to run its access
-  // again.
-  for (Waiter& w : s_paging.waiters) {
-    if (w.tid != 0 && !waits_for_frame_locked(w.va)) {
-      const uint64_t tid = w.tid;
-      w = Waiter{};
-      return request(tid, PAGE_WAKE);
-    }
+  // Drop already-resident or reclaimed entries and wake their futex slot.
+  while (s_paging.pending_count != 0 &&
+         !waits_for_frame_locked(s_paging.pending_va[0])) {
+    const uint64_t va = s_paging.pending_va[0];
+    pop_fault_locked(0);
+    return request(notify_page_ready_locked(va), PAGE_READY);
   }
-  // The first of the others gets a frame for its page, after a page has gone
-  // out if there is none to spare. If none may go, the frames are held by
-  // memory that is not pageable, and the threads go on waiting.
-  for (Waiter& w : s_paging.waiters) {
-    if (w.tid == 0) {
-      continue;
-    }
+
+  if (s_paging.pending_count != 0) {
     if (!frame_to_spare()) {
       if (free_a_frame_locked(buf)) {
         return request(j.slot, PAGE_WRITE);
       }
-      break;
     }
-    const uint64_t pa = frame::alloc(1);
-    if (pa == 0) {
-      break;
+    if (frame_to_spare()) {
+      const uint64_t pa = frame::alloc(1);
+      if (pa != 0) {
+        const uint64_t va = s_paging.pending_va[0];
+        const uint64_t e = entry_locked(va);
+        if (pte_kind(e) == pte::KindSwapped) {
+          j = Job{JOB_IN, pte_slot(e), va, pa, 0, false};
+          return request(j.slot, PAGE_READ);
+        }
+        bring_in_locked(va, pa, nullptr);
+        pop_fault_locked(0);
+        return request(notify_page_ready_locked(va), PAGE_READY);
+      }
     }
-    const uint64_t e = entry_locked(w.va);
-    if (pte_kind(e) == pte::KindSwapped) {
-      j = Job{JOB_IN, pte_slot(e), w.va, pa};
-      return request(j.slot, PAGE_READ);
-    }
-    bring_in_locked(w.va, pa, nullptr);  // Fresh: zeroed, and in at once
-    const uint64_t tid = w.tid;
-    w = Waiter{};
-    return request(tid, PAGE_WAKE);
   }
 
   // FRAMES: once fewer than `low` frames are free, pages go out until `high`
@@ -433,8 +439,7 @@ uint64_t next_job_locked(Capability buf) {
   while (s_paging.evict_next < s_paging.evict_end) {
     const uint64_t va = s_paging.evict_next;
     s_paging.evict_next += PAGE_SIZE;
-    if (is_pageable_locked(va) && pte_resident(entry_locked(va)) &&
-        !is_recent(va)) {
+    if (is_pageable_va(va) && pte_resident(entry_locked(va))) {
       send_out_locked(va, buf);
       return request(j.slot, PAGE_WRITE);
     }
@@ -446,95 +451,131 @@ uint64_t next_job_locked(Capability buf) {
     const uint64_t slot = next_check_locked(s_paging.check_next);
     s_paging.check_next = slot < slot_count() ? slot + 1 : slot_count();
     if (slot < slot_count()) {
-      j = Job{JOB_CHECK, slot, 0, 0};
+      j = Job{JOB_CHECK, slot, 0, 0, 0, false};
       return request(slot, PAGE_READ);
     }
   }
   return PAGE_NONE;
 }
 
-// THE PAGER: the job handed out is done; `buf` holds what a read read. A
-// read whose copy is not the page that went out stays to be done again.
-void finish_job_locked(Capability buf) {
+uint64_t finish_job_locked(Capability buf, bool ok) {
   const Job j = s_paging.job;
+  if (j.op == JOB_OUT) {
+    if (!ok && !j.reclaimed) {
+      if (j.retries < MAX_JOB_RETRIES) {
+        s_paging.job.retries += 1;
+        return PAGE_FUTEX_SLOTS;
+      }
+      give_frame_locked(j.va, j.frame);
+      free_slot_locked(j.slot);
+    } else {
+      frame::free(j.frame, 1);
+      if (j.reclaimed) {
+        free_slot_locked(j.slot);
+      } else {
+        s_paging.writes += 1;
+      }
+    }
+    s_paging.job = Job{};
+    return PAGE_FUTEX_SLOTS;
+  }
+
   if (j.op == JOB_IN) {
-    // The page may have been freed and reclaimed while it was read.
     const uint64_t e = entry_locked(j.va);
     if (pte_kind(e) != pte::KindSwapped || pte_slot(e) != j.slot) {
       frame::free(j.frame, 1);
-    } else if (!bring_in_locked(j.va, j.frame, buf)) {
-      return;
+      remove_fault_va_locked(j.va);
+      s_paging.job = Job{};
+      return notify_page_ready_locked(j.va);
     }
-  } else if (j.op == JOB_CHECK && slot_in_use(j.slot)) {
-    // Into the kernel's own page first: what is checked is what is decoded.
-    volatile uint64_t* w = reinterpret_cast<volatile uint64_t*>(s_paging.scratch);
-    const auto* from = reinterpret_cast<const volatile uint64_t*>(buf);
-    for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
-      w[i] = from[i];
+    if (!ok || !bring_in_locked(j.va, j.frame, buf)) {
+      if (j.retries < MAX_JOB_RETRIES) {
+        s_paging.job.retries += 1;
+        return PAGE_FUTEX_SLOTS;
+      }
+      frame::free(j.frame, 1);
+      remove_fault_va_locked(j.va);
+      s_paging.job = Job{};
+      return notify_page_ready_locked(j.va);
     }
+    remove_fault_va_locked(j.va);
+    s_paging.job = Job{};
+    return notify_page_ready_locked(j.va);
+  }
+
+  if (j.op == JOB_CHECK && slot_in_use(j.slot)) {
     SlotInfo& info = s_paging.slots[j.slot];
-#if defined(SIGNETOS_SWAP_HASH)
-    if (!digest_matches(info, w)) {
-      s_paging.digest_errors += 1;
-      return;
-    }
-#endif
-    const auto* c = reinterpret_cast<const volatile Capability*>(w);
-    for (size_t i = 0; i < CAPS_PER_PAGE; ++i) {
-      if (has_tag(info, i) && revoke::is_revoked(c[i])) {
-        info.tags[i / 8] = static_cast<uint8_t>(info.tags[i / 8] & ~(1u << (i % 8)));
+    bool verified = false;
+    uint64_t* w = reinterpret_cast<uint64_t*>(s_paging.scratch);
+    if (ok) {
+      const auto* from = reinterpret_cast<const volatile uint64_t*>(buf);
+      for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
+        w[i] = from[i];
+      }
+      verified = digest_matches(info, w);
+      if (!verified) {
+        s_paging.digest_errors += 1;
       }
     }
-    s_paging.checks += 1;
+    if (!verified) {
+      if (j.retries < MAX_JOB_RETRIES) {
+        s_paging.job.retries += 1;
+        return PAGE_FUTEX_SLOTS;
+      }
+      for (uint8_t& b : info.tags) {
+        b = 0;
+      }
+    } else {
+      const auto* c = reinterpret_cast<const Capability*>(w);
+      for (size_t i = 0; i < CAPS_PER_PAGE; ++i) {
+        if (has_tag(info, i) && revoke::is_revoked(c[i])) {
+          info.tags[i / 8] =
+              static_cast<uint8_t>(info.tags[i / 8] & ~(1u << (i % 8)));
+        }
+      }
+      s_paging.checks += 1;
+    }
   }
   s_paging.job = Job{};
+  return PAGE_FUTEX_SLOTS;
 }
 
-// `blk`'s page for a transfer (THE PAGER): writable, 4 KiB from its address,
-// aligned, resident, and not pageable.
 bool is_pager_buffer_locked(Capability c) {
-  if (!capability_is_valid(c) || __builtin_cheri_type_get(c) != 0) {
+  if (!capability_is_valid(c) || sealing::is_sealed(c)) {
     return false;
   }
   const uint64_t base = capability_get_base(c);
+  const uint64_t len = capability_get_length(c);
   const uint64_t addr = capability_get_address(c);
   return capability_has_perms(c, perms::Load | perms::Store) &&
-         addr % PAGE_SIZE == 0 && addr >= base &&
-         base + capability_get_length(c) - addr >= PAGE_SIZE &&
-         in_pool(addr) && pte_resident(entry_locked(addr)) &&
-         !is_pageable_locked(addr);
-}
-
-// True if every page of `[va, va + len)` is resident.
-bool resident_locked(uint64_t va, size_t len) {
-  if (va + len < va) {
-    return false;
-  }
-  for (uint64_t cur = va & ~(PAGE_SIZE - 1); cur < va + len; cur += PAGE_SIZE) {
-    if (!pte_resident(leaf_flags(cur))) {
-      return false;
-    }
-  }
-  return true;
+         (addr % PAGE_SIZE) == 0 && addr >= base && (addr - base) <= len &&
+         (len - (addr - base)) >= PAGE_SIZE && in_pool(addr) &&
+         !is_pageable_va(addr) && pte_resident(entry_locked(addr));
 }
 
 }  // namespace
 
-Status setup_paging(size_t slots) {
+Status setup_paging(Capability mem_quota, size_t slots, Capability* out_futex) {
   if (!is_initialized() || !capability_is_valid(s_retag_root)) {
     return Status::NotInitialized;
   }
-  // A Swapped entry names its slot in SlotBits bits above SlotShift.
   if (slots == 0 || slots > (1ULL << pte::SlotBits)) {
     return Status::InvalidSize;
   }
-  // The kernel's memory for paging, zeroed: a scratch page, a bit per slot,
-  // and a SlotInfo per slot.
   const size_t bit_bytes = ((slots + 63) / 64) * sizeof(uint64_t);
-  const size_t bytes = PAGE_SIZE + bit_bytes + (slots * sizeof(SlotInfo));
-  const Capability mem =
-      alloc_pages(round_up_pages((bytes + PAGE_SIZE - 1) / PAGE_SIZE));
+  const size_t bytes = (2 * PAGE_SIZE) + bit_bytes + (slots * sizeof(SlotInfo));
+  const size_t pages = round_up_pages((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+  if (pages == 0) {
+    return Status::InvalidSize;
+  }
+  const uint64_t billed = pages * PAGE_SIZE;
+  const Status charged = quota::charge(mem_quota, billed);
+  if (charged != Status::Ok) {
+    return charged;
+  }
+  const Capability mem = alloc_pages(pages);
   if (!capability_is_valid(mem)) {
+    quota::refund(mem_quota, billed);
     return Status::NoMemory;
   }
   {
@@ -542,32 +583,48 @@ Status setup_paging(size_t slots) {
     if (!paging_on()) {
       auto* p = reinterpret_cast<uint8_t*>(mem);
       s_paging.scratch = capability_set_bounds(mem, PAGE_SIZE);
-      s_paging.slot_used = reinterpret_cast<uint64_t*>(p + PAGE_SIZE);
-      s_paging.slots = reinterpret_cast<SlotInfo*>(p + PAGE_SIZE + bit_bytes);
+      const Capability futex_cap = capability_set_bounds(
+          capability_set_address(mem, capability_get_address(mem) + PAGE_SIZE),
+          PAGE_SIZE);
+      s_paging.futex = reinterpret_cast<PagerFutex*>(futex_cap);
+      s_paging.slot_used = reinterpret_cast<uint64_t*>(p + (2 * PAGE_SIZE));
+      s_paging.slots =
+          reinterpret_cast<SlotInfo*>(p + (2 * PAGE_SIZE) + bit_bytes);
       s_paging.check_next = slots;
       __atomic_store_n(&s_slot_count, slots, __ATOMIC_RELEASE);
+      if (out_futex != nullptr) {
+        *out_futex = capability_and_perms(futex_cap, perms::Load);
+      }
       return Status::Ok;
     }
   }
-  free_pages(mem);
+  quota::owe(mem_quota, free_pages(mem));
   return Status::Busy;
 }
 
 bool paging_on() { return slot_count() != 0; }
 
 size_t swap_slots() { return slot_count(); }
+size_t reserve_frames_count() { return paging_on() ? reserve_frames() : 0; }
 
-void slot_reclaimed_locked(uint64_t slot) { free_slot_locked(slot); }
+void slot_reclaimed_locked(uint64_t slot) {
+  if (s_paging.job.op == JOB_OUT && s_paging.job.slot == slot) {
+    s_paging.job.reclaimed = true;
+    return;
+  }
+  free_slot_locked(slot);
+}
 
-Fault fault(uint64_t addr, bool can_wait, uint64_t tid) {
+Fault fault(uint64_t addr, bool can_wait, uint64_t* out_wait_addr,
+            uint64_t* out_wake_addr) {
   const uint64_t va = addr & ~(PAGE_SIZE - 1);
-  if (!paging_on() || !in_pool(va)) {
+  if (!paging_on() || !is_pageable_va(va)) {
     return Fault::No;
   }
   Locked hold(s_lock);
-  // Paging's only if the page is in use with no frame (FAULTS). No other
-  // memory is ever seen so: alloc_pages gives it its frames before it lets
-  // go of the lock.
+  if (mark_accessed_locked(va)) {
+    return Fault::Retry;
+  }
   if (!waits_for_frame_locked(va)) {
     return Fault::No;
   }
@@ -578,32 +635,30 @@ Fault fault(uint64_t addr, bool can_wait, uint64_t tid) {
       return Fault::Retry;
     }
   }
-  // The rest is the pager's to do, and the thread has to wait for it.
   if (!can_wait) {
     return Fault::No;
   }
-  add_waiter_locked(va, tid);
+  enqueue_fault_locked(va);
+  notify_pager_work_locked();
+  *out_wait_addr = page_ready_va(va);
+  *out_wake_addr = pager_work_va();
   return Fault::Wait;
 }
 
-uint64_t page_next(Capability buf, uint64_t tid) {
+uint64_t page_next(Capability buf) {
   Locked hold(s_lock);
   if (!paging_on() || !is_pager_buffer_locked(buf)) {
     return PAGE_NONE;
   }
-  __atomic_store_n(&s_paging.pager, tid, __ATOMIC_RELAXED);
   return next_job_locked(buf);
 }
 
-uint64_t pager_tid() {
-  return __atomic_load_n(&s_paging.pager, __ATOMIC_RELAXED);
-}
-
-void page_done(Capability buf) {
+uint64_t page_done(Capability buf, bool ok) {
   Locked hold(s_lock);
   if (paging_on() && is_pager_buffer_locked(buf)) {
-    finish_job_locked(buf);
+    return finish_job_locked(buf, ok);
   }
+  return PAGE_FUTEX_SLOTS;
 }
 
 bool start_checks() {
@@ -612,7 +667,11 @@ bool start_checks() {
   }
   Locked hold(s_lock);
   s_paging.check_next = next_check_locked(0);
-  return s_paging.check_next < slot_count();
+  if (s_paging.check_next < slot_count()) {
+    notify_pager_work_locked();
+    return true;
+  }
+  return false;
 }
 
 bool checks_pending() {
@@ -620,24 +679,6 @@ bool checks_pending() {
   return paging_on() &&
          (s_paging.check_next < slot_count() || s_paging.job.op == JOB_CHECK);
 }
-
-bool hold_resident(uint64_t va, size_t len) {
-  if (!is_initialized()) {
-    return false;
-  }
-  s_lock.acquire();
-  if (!resident_locked(va, len)) {
-    s_lock.release();
-    return false;
-  }
-  // And checked (CHECKED PAGES): the kernel is about to load from them.
-  for (uint64_t cur = va & ~(PAGE_SIZE - 1); cur < va + len; cur += PAGE_SIZE) {
-    check_page_locked(cur);
-  }
-  return true;
-}
-
-void release_resident() { s_lock.release(); }
 
 bool set_retag_root(Capability root) {
   s_retag_root = nullptr;
@@ -668,9 +709,8 @@ bool set_retag_root(Capability root) {
   }
   s_ct_shift = static_cast<uint64_t>(__builtin_ctzll(diff));
   s_seal_root = capability_and_perms(sealing::g_type_root, perms::Seal);
-  // Pageable user memory never holds raw sealing authorities; drop Seal and
-  // Unseal from the retag root so `cbld` can never recreate an unseal key.
-  s_retag_root = capability_and_perms(root, ~(perms::Seal | perms::Unseal));
+  s_retag_root = capability_and_perms(
+      root, ~(perms::Seal | perms::Unseal | perms::AccessSystemRegs));
   return capability_is_valid(s_seal_root) && capability_is_valid(s_retag_root);
 }
 

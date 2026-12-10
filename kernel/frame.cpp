@@ -37,6 +37,8 @@ SpinLock s_lock;
 
 // One bit per frame: set while the frame is allocated, clear while it is free.
 uint64_t* s_allocated = nullptr;
+// One VA per frame: 0 if free or pinned, else the pageable page mapped on it.
+uint64_t* s_owner_va = nullptr;
 
 uint64_t s_pool_base    = 0;
 uint64_t s_pool_bytes   = 0;
@@ -130,6 +132,7 @@ void discover(Capability root_data_cap, Capability dtb_cap) {
 void init() {
     s_lock            = SpinLock{};
     s_allocated       = nullptr;
+    s_owner_va        = nullptr;
     s_pool_base       = 0;
     s_pool_bytes      = 0;
     s_pool_pages      = 0;
@@ -150,25 +153,33 @@ void init() {
         (total_frames + FRAMES_PER_WORD - 1) / FRAMES_PER_WORD;
     const size_t bitmap_pages =
         (max_words * sizeof(uint64_t) + vm::PAGE_SIZE - 1) / vm::PAGE_SIZE;
+    const size_t owner_pages =
+        (total_frames * sizeof(uint64_t) + vm::PAGE_SIZE - 1) / vm::PAGE_SIZE;
+    const size_t meta_pages = bitmap_pages + owner_pages;
 
-    if (total_frames <= bitmap_pages) {
+    if (total_frames <= meta_pages) {
         return;
     }
 
-    Capability bm_cap =
-        vm::phys_view(region_base, bitmap_pages * vm::PAGE_SIZE);
-    if (!capability_is_valid(bm_cap)) {
+    Capability meta_cap =
+        vm::phys_view(region_base, meta_pages * vm::PAGE_SIZE);
+    if (!capability_is_valid(meta_cap)) {
         return;
     }
 
-    s_allocated    = reinterpret_cast<uint64_t*>(bm_cap);
-    s_pool_base    = region_base + (bitmap_pages * vm::PAGE_SIZE);
-    s_pool_pages   = total_frames - bitmap_pages;
+    auto* meta     = reinterpret_cast<uint8_t*>(meta_cap);
+    s_allocated    = reinterpret_cast<uint64_t*>(meta);
+    s_owner_va     = reinterpret_cast<uint64_t*>(meta + (bitmap_pages * vm::PAGE_SIZE));
+    s_pool_base    = region_base + (meta_pages * vm::PAGE_SIZE);
+    s_pool_pages   = total_frames - meta_pages;
     s_pool_bytes   = static_cast<uint64_t>(s_pool_pages) * vm::PAGE_SIZE;
     s_bitmap_words = (s_pool_pages + FRAMES_PER_WORD - 1) / FRAMES_PER_WORD;
 
     for (size_t w = 0; w < s_bitmap_words; ++w) {
         s_allocated[w] = 0;
+    }
+    for (size_t i = 0; i < s_pool_pages; ++i) {
+        s_owner_va[i] = 0;
     }
     s_initialized = true;
 
@@ -230,6 +241,7 @@ bool free(uint64_t pa, size_t pages) {
 
     for (size_t i = start; i < start + pages; ++i) {
         clear_bit(s_allocated, i);
+        __atomic_store_n(&s_owner_va[i], 0ULL, __ATOMIC_RELAXED);
     }
     // The search for a free frame must not start above these.
     if (start / FRAMES_PER_WORD < s_first_open) {
@@ -255,6 +267,19 @@ size_t free_pages() {
 }
 size_t allocated_pages() {
     return __atomic_load_n(&s_allocated_count, __ATOMIC_RELAXED);
+}
+
+void set_owner(uint64_t pa, uint64_t va) {
+    const size_t i = index_of(pa);
+    if (i < s_pool_pages) {
+        __atomic_store_n(&s_owner_va[i], va, __ATOMIC_RELAXED);
+    }
+}
+
+uint64_t owner_at(size_t frame_index) {
+    return frame_index < s_pool_pages
+               ? __atomic_load_n(&s_owner_va[frame_index], __ATOMIC_RELAXED)
+               : 0;
 }
 
 } // namespace signetos::frame

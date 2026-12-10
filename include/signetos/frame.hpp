@@ -95,4 +95,8 @@ bool is_allocated(uint64_t pa);
 size_t free_pages();
 size_t allocated_pages();
 
+// Per-frame reverse map for pageable pages (0 = free or pinned).
+void set_owner(uint64_t pa, uint64_t va);
+uint64_t owner_at(size_t frame_index);
+
 } // namespace signetos::frame

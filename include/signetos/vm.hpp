@@ -128,8 +128,9 @@ uint64_t kernel_base();  // KERNEL_BASE, as discovered from the DTB
 // The base is gigabyte-aligned rather than KERNEL_BASE + KERNEL_SIZE because
 // sentry.cpp holds one capability spanning the whole range, and a ~250GB CHERI
 // capability is only representable with a base aligned that coarsely.
-constexpr uint64_t DYNAMIC_BASE = 0xC0000000ULL;    // 3GB, next GB above the image
-constexpr uint64_t DYNAMIC_TOP  = 0x4000000000ULL;  // top of the lower half
+constexpr uint64_t DYNAMIC_BASE  = 0xC0000000ULL;    // 3 GiB: pinned pool
+constexpr uint64_t PAGEABLE_BASE = 0x1000000000ULL;  // 64 GiB: pageable pool
+constexpr uint64_t DYNAMIC_TOP   = 0x4000000000ULL;  // 256 GiB: top of lower half
 
 // REVOCATION BITMAP
 //
@@ -154,6 +155,10 @@ constexpr uint64_t bitmap_of(uint64_t va, unsigned which) {
   return BITMAP_BASE + which * BITMAP_BYTES + (va - DYNAMIC_BASE) / 128;
 }
 static_assert(bitmap_of(BITMAP_BASE, 0) <= BITMAP_BASE + BITMAP_BYTES);
+
+constexpr bool is_pageable_va(uint64_t va) {
+  return va >= PAGEABLE_BASE && va < BITMAP_BASE;
+}
 
 // PAGES
 //
@@ -544,110 +549,65 @@ Capability bitmap_view();
 // only through `fs` and the console, which touch a program's memory only
 // while holding nothing the pager needs.
 
-// What paging makes of a page fault (FAULTS). No: an ordinary fault. Retry:
-// the page is in now. Wait: the thread waits for it, and is to block until
-// the pager wakes it.
+// Safe copies between kernel and user memory (checks bounds, perms, residence,
+// and stale CapGen under `vm::s_lock`). Returns false if any page is swapped or
+// unmapped.
+bool copy_from_user(void* dst, Capability src, size_t len, bool caps = false);
+bool copy_to_user(Capability dst, const void* src, size_t len,
+                  bool caps = false);
+bool copy_user(Capability dst, Capability src, size_t len, bool caps = false);
+
 enum class Fault { No, Retry, Wait };
 
 #if defined(SIGNETOS_PAGING)
 
-// Sets paging up, once, for `slots` pages of swap. NotInitialized without a
-// root to build capabilities from (set_retag_root); Busy if it is set up
-// already; InvalidSize if `slots` is 0, or more than an entry can name;
-// NoMemory without the memory for what is kept beside each slot.
-Status setup_paging(size_t slots);
+constexpr size_t PAGE_FUTEX_SLOTS = (PAGE_SIZE / sizeof(uint64_t)) - 1;  // 511
+struct alignas(PAGE_SIZE) PagerFutex {
+  uint64_t page_ready[PAGE_FUTEX_SLOTS];
+  uint64_t pager_work;
+};
+static_assert(sizeof(PagerFutex) == PAGE_SIZE);
+
+Status setup_paging(Capability mem_quota, size_t slots, Capability* out_futex);
 bool paging_on();
 
-// FAULTS: a page fault at `addr` by thread `tid`, which can wait for a page
-// only if `can_wait`. `pager_tid` is the pager's thread, or 0.
-Fault fault(uint64_t addr, bool can_wait, uint64_t tid);
-uint64_t pager_tid();
+Fault fault(uint64_t addr, bool can_wait, uint64_t* out_wait_addr,
+            uint64_t* out_wake_addr);
 
-// THE PAGER. What `page_next` returns: PAGE_NONE; PAGE_READ or PAGE_WRITE in
-// the low byte with the slot above it; or PAGE_WAKE with the tid of a thread
-// to wake above it. `buf` is `blk`'s page for the transfer: writable, 4 KiB
-// from its address, aligned, and never pageable. `page_next` hands out a
-// read or write again until `page_done` says it is done; a wake is handed
-// out once, and needs no `page_done`. `tid` is the caller's, which faults
-// then wake (FAULTS).
-constexpr uint64_t PAGE_NONE = 0;
-constexpr uint64_t PAGE_READ = 1;
-constexpr uint64_t PAGE_WRITE = 2;
-constexpr uint64_t PAGE_WAKE = 3;
-constexpr uint64_t PAGE_OP_MASK = 0xFF;
+constexpr uint64_t PAGE_NONE       = 0;
+constexpr uint64_t PAGE_READ       = 1;
+constexpr uint64_t PAGE_WRITE      = 2;
+constexpr uint64_t PAGE_READY      = 4;
+constexpr uint64_t PAGE_OP_MASK    = 0xFF;
 constexpr unsigned PAGE_SLOT_SHIFT = 8;
-uint64_t page_next(Capability buf, uint64_t tid);
-void page_done(Capability buf);
+uint64_t page_next(Capability buf);
+uint64_t page_done(Capability buf, bool ok);
 
-// REVOCATION, for `revoke`. `start_checks` begins the checks of swap a sweep
-// needs and says whether there are any; `checks_pending` whether they are
-// still going on. `release_held` frees the addresses the sweep reclaimed,
-// once it is complete.
 bool start_checks();
 bool checks_pending();
 void release_held();
 
-// KERNEL ACCESS. Holds the VM lock, and so keeps every page of
-// `[va, va + len)` in RAM and checked, while it lives; `ok()` false, holding
-// nothing, if any of them is not in RAM. Nothing that takes a lock listed
-// before the VM lock (lock.hpp) may be taken while it is held.
-bool hold_resident(uint64_t va, size_t len);
-void release_resident();
-class ResidentHold {
- public:
-  ResidentHold(uint64_t va, size_t len) : held_(hold_resident(va, len)) {}
-  ~ResidentHold() {
-    if (held_) {
-      release_resident();
-    }
-  }
-  ResidentHold(const ResidentHold&) = delete;
-  ResidentHold& operator=(const ResidentHold&) = delete;
-  bool ok() const { return held_; }
-
- private:
-  bool held_;
-};
-
-// Keeps `root`, the boot root, to build capabilities again (CAPABILITIES),
-// once it has found where a capability's type sits in its bits. Called once
-// at boot. False if it cannot: paging then stays off.
 bool set_retag_root(Capability root);
 
-// sys_page_test, for the shell's `pagetest`, built in only with PAGE_TEST=1
-// (Makefile). EVICT sends the resident pages of the range `cap` covers out,
-// and returns how many pages that is. Every other `op` returns one count,
-// and takes no `cap`: the kernel writes nothing to its caller's memory.
-// ~0 if refused, and always without PAGE_TEST.
 constexpr uint64_t PAGE_TEST_EVICT = 0;
-constexpr uint64_t PAGE_TEST_SLOTS = 1;          // pages of swap
-constexpr uint64_t PAGE_TEST_FREE_FRAMES = 2;    // free frames now
-constexpr uint64_t PAGE_TEST_RESERVE = 3;        // of them, the reserve (FRAMES)
-constexpr uint64_t PAGE_TEST_READS = 4;          // pages read back for faults
-constexpr uint64_t PAGE_TEST_WRITES = 5;         // pages written out
-constexpr uint64_t PAGE_TEST_CHECKS = 6;         // pages read back for checks
-constexpr uint64_t PAGE_TEST_DIGEST_ERRORS = 7;  // copies refused (SWAP_HASH)
-constexpr uint64_t PAGE_TEST_EVICTING = 8;       // pages EVICT has yet to send
+constexpr uint64_t PAGE_TEST_SLOTS = 1;
+constexpr uint64_t PAGE_TEST_FREE_FRAMES = 2;
+constexpr uint64_t PAGE_TEST_RESERVE = 3;
+constexpr uint64_t PAGE_TEST_READS = 4;
+constexpr uint64_t PAGE_TEST_WRITES = 5;
+constexpr uint64_t PAGE_TEST_CHECKS = 6;
+constexpr uint64_t PAGE_TEST_DIGEST_ERRORS = 7;
+constexpr uint64_t PAGE_TEST_EVICTING = 8;
 uint64_t page_test(uint64_t op, Capability cap);
 
 #else  // !SIGNETOS_PAGING
 
-// Every page in use is resident, so each place the kernel meets paging does
-// nothing: no fault is paging's, a sweep has nothing on disk to check,
-// memory the kernel is about to touch is always there (it is only checked,
-// KERNEL ACCESS), and the boot root is not kept.
 constexpr bool paging_on() { return false; }
 inline bool set_retag_root(Capability) { return true; }
-inline Fault fault(uint64_t, bool, uint64_t) { return Fault::No; }
-inline uint64_t pager_tid() { return 0; }
+inline Fault fault(uint64_t, bool, uint64_t*, uint64_t*) { return Fault::No; }
 inline bool start_checks() { return false; }
 inline bool checks_pending() { return false; }
 inline void release_held() {}
-class ResidentHold {
- public:
-  ResidentHold(uint64_t va, size_t len) { check_pages(va, len); }
-  bool ok() const { return true; }
-};
 
 #endif  // SIGNETOS_PAGING
 

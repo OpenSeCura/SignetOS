@@ -138,7 +138,7 @@
 //                                                 and children);
 //                                                 compartment.cpp (range and
 //                                                 entry pages, the table)
-//   a compartment's memory read for a call        `vm::ResidentHold`;
+//   a compartment's memory read for a call        `vm::copy_from_user` / `copy_to_user`;
 //                                                 compartment.cpp, `cow`
 //   a fault handler's saved context               trap.cpp, `install_context`
 //

@@ -298,10 +298,9 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
                                                TrapFrame* frame) {
   const bool async = (mcause & INTERRUPT_BIT) != 0;
   const uint64_t mepc = capability_get_address(frame->mepcc);
-  // What the interrupt handler is told: the interrupt, or that the thread
-  // waits for a page (below), and the pager's tid for that.
   uint64_t cause = mcause;
-  uint64_t pager = 0;
+  uint64_t aux = 0;
+  uint64_t aux2 = 0;
   frame->flags = 0;
   frame->fault_status = 0;
   frame->handler_comp = nullptr;
@@ -340,12 +339,9 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
     if (vm::paging_on() &&
         (mcause == EXC_INST_PAGE_FAULT || mcause == EXC_LOAD_PAGE_FAULT ||
          mcause == EXC_STORE_PAGE_FAULT)) {
-      // MPIE is the MIE the faulting code had: only code that can be
-      // interrupted can wait for a page.
       uint64_t mstatus = 0;
       __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
-      paging = vm::fault(mtval, (mstatus & MSTATUS_MPIE) != 0,
-                         thread::current_tid());
+      paging = vm::fault(mtval, (mstatus & MSTATUS_MPIE) != 0, &aux, &aux2);
     }
     if (paging == vm::Fault::No) {
       return dispatch_fault(mcause, mtval, mtval2, frame);
@@ -353,18 +349,14 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
     if (paging == vm::Fault::Retry) {
       return nullptr;
     }
-    // Waiting for a page: the interrupt handler is told so (PAGE_WAIT),
-    // blocks the thread and wakes the pager, which wakes the thread again
-    // once the page is in; the access then runs again.
-    cause = PAGE_WAIT;
-    pager = vm::pager_tid();
+    cause = TRAP_FUTEX;
   }
 
   // Wake this hart's interrupt handler, the interrupted thread stays parked in `frame`.
   if (async && mcause == IRQ_M_TIMER) {
     irq::rearm_tick();
   }
-  if (!thread::wake_handler(frame, cause, pager) && async) {
+  if (!thread::wake_handler(frame, cause, aux, aux2) && async) {
     irq::silence(mcause);
   }
   return nullptr;

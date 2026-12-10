@@ -1266,19 +1266,7 @@ extern "C" int64_t sched_futex_wait_entry(Capability word_cap,
   return cur->timed_out ? init::SCHED_TIMED_OUT : init::SCHED_OK;
 }
 
-extern "C" int64_t sched_futex_wake_entry(Capability word_cap,
-                                          uint64_t max_count) {
-  if (caller() == nullptr) {
-    return init::SCHED_INVALID_THREAD;
-  }
-  if (open_lock_word(word_cap) == nullptr) {
-    return init::SCHED_BAD_REQUEST;
-  }
-  if (max_count == 0) {
-    return 0;
-  }
-  BusyScope busy;
-  const uint64_t addr = capability_get_address(word_cap);
+static int64_t futex_wake_addr_locked(uint64_t addr, uint64_t max_count) {
   int64_t woken = 0;
   while (static_cast<uint64_t>(woken) < max_count) {
     ThreadRec* next = nullptr;
@@ -1292,6 +1280,7 @@ extern "C" int64_t sched_futex_wake_entry(Capability word_cap,
       break;
     }
     next->lock_word = 0;
+    next->wake_at_us = 0;
     next->state = T_READY;
     woken += 1;
   }
@@ -1299,6 +1288,21 @@ extern "C" int64_t sched_futex_wake_entry(Capability word_cap,
     note_wakeup();
   }
   return woken;
+}
+
+extern "C" int64_t sched_futex_wake_entry(Capability word_cap,
+                                          uint64_t max_count) {
+  if (caller() == nullptr) {
+    return init::SCHED_INVALID_THREAD;
+  }
+  if (open_lock_word(word_cap) == nullptr) {
+    return init::SCHED_BAD_REQUEST;
+  }
+  if (max_count == 0) {
+    return 0;
+  }
+  BusyScope busy;
+  return futex_wake_addr_locked(capability_get_address(word_cap), max_count);
 }
 
 // --- Device interrupts (DEVICE INTERRUPTS in the header) -----------------------
@@ -1446,16 +1450,10 @@ extern "C" Capability sched_irq_route_entry(uint64_t source) {
   return wait;
 }
 
-// The longest a thread waiting for a page sleeps before it tries again
-// (BLOCKING).
-constexpr uint64_t PAGE_WAIT_MAX_US = 10'000;
+constexpr uint64_t TRAP_FUTEX_TIMEOUT_US = 10'000;
 
-// One interrupt (irq::Event), in the interrupt handler's thread: the thread
-// to run next, or null to carry on with the interrupted one. A device
-// interrupt only wakes its driver (DEVICE INTERRUPTS); the tick picks
-// (PREEMPTION); with PAGE_WAIT for the cause, the interrupted thread waits
-// for a page (BLOCKING).
-Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
+Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t wait_addr,
+                        uint64_t wake_addr) {
   if (cause == irq::IRQ_M_EXT) {
     claim_and_wake();
     return nullptr;
@@ -1471,20 +1469,23 @@ Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
   }
   const uint64_t now = now_us();
   charge_running(now);
-#if defined(SIGNETOS_PAGING)
-  // Always honor PAGE_WAIT (even for a killed thread unwinding an active call)
-  // so it wakes the pager instead of spinning on the same page fault forever.
-  const bool page_wait = (cause == irq::PAGE_WAIT);
-#else
-  const bool page_wait = false;  // no thread ever waits for a page
-#endif
-  if (page_wait) {
-    if (pager != 0) {
-      sched_wake_entry(pager);
+  const bool trap_futex_wait = (cause == irq::TRAP_FUTEX && wait_addr != 0);
+  if (cause == irq::TRAP_FUTEX) {
+    if (wake_addr != 0) {
+      futex_wake_addr_locked(wake_addr, 1);
     }
-    cur->timed_out = false;
-    cur->wake_at_us = now + PAGE_WAIT_MAX_US;
-    __atomic_store_n(&cur->state, T_BLOCKED, __ATOMIC_SEQ_CST);
+    if (wait_addr == 0) {
+      if (wake_addr != 0) {
+        busy_end();
+        return nullptr;
+      }
+    } else {
+      cur->timed_out = false;
+      cur->wake_at_us = now + TRAP_FUTEX_TIMEOUT_US;
+      cur->lock_word = wait_addr;
+      cur->lock_since_us = now;
+      __atomic_store_n(&cur->state, T_FUTEX_WAIT, __ATOMIC_SEQ_CST);
+    }
   }
   for (;;) {
     ThreadRec* next = pick(now);
@@ -1494,22 +1495,18 @@ Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
     }
     if (next == nullptr || next == cur) {
       if (next == nullptr) {
-        // Nothing else can run, and a handler cannot idle (IDLE): `cur` runs
-        // on, on spare time, billed to nobody (BUDGETS). One waiting for a
-        // page faults again and is back here.
         cur->paying = nullptr;
-        if (page_wait) {
-          uint32_t expected = T_BLOCKED;
+        if (trap_futex_wait) {
+          uint32_t expected = T_FUTEX_WAIT;
           __atomic_compare_exchange_n(&cur->state, &expected, T_READY, false,
                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+          cur->lock_word = 0;
           cur->wake_at_us = 0;
         }
       }
       busy_end();
       return nullptr;
     }
-    // Someone else should run: the handler's wait resumes it, and `cur`
-    // stays parked until it is switched to again.
     s_running = next;
     s_slice_start_us = now;
     busy_end();
@@ -1517,11 +1514,6 @@ Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t pager) {
   }
 }
 
-// The interrupt handler's thread (irq.hpp; thread.hpp, THE INTERRUPT
-// HANDLER), which `init` creates on this entry and installs. It runs masked,
-// on its own stack, and spends its life waiting in `sys_trap_wait`, which
-// runs the thread it names and returns at the next interrupt. The interrupt
-// that starts it is not reported, so its first wait names nobody.
 extern "C" void sched_interrupt_entry(Capability arg) {
   (void)arg;
   irq::Event ev{};
@@ -1529,7 +1521,7 @@ extern "C" void sched_interrupt_entry(Capability arg) {
   using FnWait = decltype(&sys_trap_wait);
   while (syscall::call<FnWait>(s_gate_invoke, s_gate_trap_wait, next,
                                reinterpret_cast<Capability>(&ev)) == 0) {
-    next = on_interrupt(ev.cause, ev.tid, ev.aux);
+    next = on_interrupt(ev.cause, ev.tid, ev.aux, ev.aux2);
   }
 }
 

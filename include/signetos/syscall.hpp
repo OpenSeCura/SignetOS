@@ -348,7 +348,9 @@ uint64_t sys_trap_wait(
 // Turns paging on, once, for `slots` pages of swap. `init` calls it after it
 // has started what paging depends on. A `Status` (vm::setup_paging).
 uint64_t sys_page_setup(
-    size_t slots
+    capability_quota_vm_t mem_quota,
+    size_t                slots,
+    capability_data_t     out_futex
 );
 
 // The pager's (`blk`'s): the next job, vm::PAGE_NONE or a read or write of a
@@ -358,7 +360,8 @@ uint64_t sys_page_next(
     capability_data_t buf
 );
 uint64_t sys_page_done(
-    capability_data_t buf
+    capability_data_t buf,
+    uint64_t          ok
 );
 
 // For the shell's `pagetest`: vm::page_test.

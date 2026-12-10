@@ -195,7 +195,8 @@ Status install_handler(Capability thread_handle);
 // Parks the running thread in its spill frame `frame` and resumes this hart's
 // interrupt handler with `(cause, tid, aux)`. Returns false if no handler is
 // waiting or no thread is running; otherwise does not return.
-bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux);
+bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux = 0,
+                  uint64_t aux2 = 0);
 
 // True if the thread running on this hart has been killed.
 bool current_kill_pending();

@@ -103,7 +103,10 @@ constexpr size_t POOL_2M = (BITMAP_BASE - DYNAMIC_BASE) / MEGAPAGE_SIZE;
 constexpr size_t POOL_1G = (BITMAP_BASE - DYNAMIC_BASE) / GIGAPAGE_SIZE;
 constexpr size_t POOL_PAGES = POOL_2M * PAGES_PER_2M;
 static_assert(DYNAMIC_BASE % GIGAPAGE_SIZE == 0 &&
-              BITMAP_BASE % GIGAPAGE_SIZE == 0);
+              PAGEABLE_BASE % GIGAPAGE_SIZE == 0 &&
+              BITMAP_BASE % GIGAPAGE_SIZE == 0 &&
+              PAGEABLE_BASE > DYNAMIC_BASE &&
+              PAGEABLE_BASE < BITMAP_BASE);
 uint16_t s_used_2m[POOL_2M];
 uint32_t s_used_1g[POOL_1G];
 
@@ -111,51 +114,19 @@ size_t s_table_pages = 0;        // frames currently held as page tables
 size_t s_alloc_pages = 0;        // pages currently handed out by alloc_pages
 size_t s_quarantined_pages = 0;  // pages freed, still mapped, awaiting a sweep
 
-// What the allocator keeps for paging, and only with it (vm.hpp, PAGES).
-//
-// A 2MB region with a page in use holds either pageable memory or memory
-// that keeps its frames, never both: a bit per region says which. It is set
-// as the first page of an empty region is reserved, and means nothing while
-// the region is empty.
 #if defined(SIGNETOS_PAGING)
-uint64_t s_pageable_2m[(POOL_2M + 63) / 64];
-size_t s_pageable_pages = 0;  // pages in use in regions of pageable memory
+size_t s_pageable_pages = 0;  // pages in use in [PAGEABLE_BASE, BITMAP_BASE)
 size_t s_held_pages = 0;      // reclaimed, Held until release_held
 
 void reset_paging_state() {
-  for (uint64_t& word : s_pageable_2m) {
-    word = 0;
-  }
   s_pageable_pages = 0;
   s_held_pages = 0;
 }
-bool region_is_pageable(size_t m) {
-  return ((s_pageable_2m[m / 64] >> (m % 64)) & 1) != 0;
-}
-void set_region_pageable(size_t m, bool pageable) {
-  const uint64_t bit = 1ULL << (m % 64);
-  s_pageable_2m[m / 64] = pageable ? (s_pageable_2m[m / 64] | bit)
-                                   : (s_pageable_2m[m / 64] & ~bit);
-}
-// Keeps `s_pageable_pages` in step with the page tables, as count_page does
-// the region counts: region `m` is of its kind before the first +1, and
-// until the last -1 (reserve_locked).
-void count_pageable(size_t m, int delta) {
-  if (region_is_pageable(m)) {
-    s_pageable_pages = static_cast<size_t>(s_pageable_pages + delta);
-  }
-}
-// Whether swap has a slot for each of `pages` more pageable pages (vm.hpp,
-// PAGING, SWAP): it has none until paging is set up.
 bool swap_has_room(size_t pages) {
   return s_pageable_pages + pages <= swap_slots();
 }
 #else
-// Nothing is pageable, and there is no swap.
 constexpr void reset_paging_state() {}
-constexpr bool region_is_pageable(size_t) { return false; }
-constexpr void set_region_pageable(size_t, bool) {}
-constexpr void count_pageable(size_t, int) {}
 constexpr bool swap_has_room(size_t) { return false; }
 #endif
 
@@ -587,7 +558,11 @@ void count_page(uint64_t va, int delta) {
   s_used_2m[m] = static_cast<uint16_t>(s_used_2m[m] + delta);
   s_used_1g[m / REGIONS_PER_1G] =
       static_cast<uint32_t>(s_used_1g[m / REGIONS_PER_1G] + delta);
-  count_pageable(m, delta);
+#if defined(SIGNETOS_PAGING)
+  if (is_pageable_va(va)) {
+    s_pageable_pages = static_cast<size_t>(s_pageable_pages + delta);
+  }
+#endif
 }
 
 // `va` if its 2MB region of the pool has anything mapped in it, else the start
@@ -659,14 +634,18 @@ size_t free_run_in(uint64_t base, size_t pages, size_t step) {
 // for a run that straddles a 2MB boundary without filling the regions it
 // touches, which costs some fragmentation and keeps the search short.
 uint64_t find_room_locked(size_t pages, uint64_t align, bool pageable) {
+  const uint64_t lo = pageable ? PAGEABLE_BASE : DYNAMIC_BASE;
+  const uint64_t hi = pageable ? BITMAP_BASE : PAGEABLE_BASE;
+  const size_t g_lo = (lo - DYNAMIC_BASE) / GIGAPAGE_SIZE;
+  const size_t g_hi = (hi - DYNAMIC_BASE) / GIGAPAGE_SIZE;
+
   if (pages <= PAGES_PER_2M && align <= MEGAPAGE_SIZE) {
-    for (size_t g = 0; g < POOL_1G; ++g) {
+    for (size_t g = g_lo; g < g_hi; ++g) {
       if (PAGES_PER_2M * REGIONS_PER_1G - s_used_1g[g] < pages) {
         continue;
       }
       for (size_t m = g * REGIONS_PER_1G; m < (g + 1) * REGIONS_PER_1G; ++m) {
-        if (PAGES_PER_2M - s_used_2m[m] < pages ||
-            (s_used_2m[m] != 0 && region_is_pageable(m) != pageable)) {
+        if (PAGES_PER_2M - s_used_2m[m] < pages) {
           continue;
         }
         const uint64_t base = DYNAMIC_BASE + (m * MEGAPAGE_SIZE);
@@ -681,9 +660,8 @@ uint64_t find_room_locked(size_t pages, uint64_t align, bool pageable) {
 
   const uint64_t bytes = pages * PAGE_SIZE;
   const uint64_t step = align > MEGAPAGE_SIZE ? align : MEGAPAGE_SIZE;
-  for (uint64_t va = (DYNAMIC_BASE + step - 1) & ~(step - 1);
-       va < BITMAP_BASE && bytes <= BITMAP_BASE - va;) {
-    // The first 2MB region of [va, va + bytes) with a page in use.
+  for (uint64_t va = (lo + step - 1) & ~(step - 1);
+       va < hi && bytes <= hi - va;) {
     uint64_t used = va;
     while (used < va + bytes &&
            s_used_2m[(used - DYNAMIC_BASE) / MEGAPAGE_SIZE] == 0) {
@@ -784,16 +762,12 @@ bool reserve_locked(uint64_t va, size_t pages, bool revocable, bool pageable) {
   size_t done = 0;
   for (; done < pages; ++done) {
     const uint64_t page = va + (done * PAGE_SIZE);
-    const size_t m = (page - DYNAMIC_BASE) / MEGAPAGE_SIZE;
-    if (s_used_2m[m] != 0 && region_is_pageable(m) != pageable) {
-      break;  // the region holds the other kind
+    if (is_pageable_va(page) != pageable) {
+      break;
     }
     uint64_t* slot = leaf_slot(page, true);
     if (slot == nullptr || pte_in_use(*slot)) {
-      break;  // no frame for a page table, or not free after all
-    }
-    if (s_used_2m[m] == 0) {
-      set_region_pageable(m, pageable);
+      break;
     }
     *slot = fresh;
     count_page(page, +1);
@@ -854,31 +828,26 @@ void give_frame_locked(uint64_t va, uint64_t pa) {
       (old & pte::Quarantined) != 0 ? (old & pte::CapGen) : s_generation;
   *slot = pte_make(pa, pte::Permissive | pte::CapWrite | gen |
                            (old & (pte::Quarantined | pte::Revocable)));
+  if (is_pageable_va(va)) {
+    frame::set_owner(pa, va);
+  }
   flush(va);
 }
 
 #if defined(SIGNETOS_PAGING)
 
-bool is_pageable_locked(uint64_t va) {
-  if (va < DYNAMIC_BASE || va >= BITMAP_BASE) {
-    return false;
-  }
-  const size_t m = (va - DYNAMIC_BASE) / MEGAPAGE_SIZE;
-  return s_used_2m[m] != 0 && region_is_pageable(m);
-}
-
-// Resident -> Swapped, for a page of pageable memory. Every thread runs on
-// this hart (vm.hpp, PAGING, ONE HART), so the local flush is all it takes.
 uint64_t take_frame_locked(uint64_t va, uint64_t slot) {
-  uint64_t* entry = is_pageable_locked(va) ? leaf_slot(va, false) : nullptr;
+  uint64_t* entry = is_pageable_va(va) ? leaf_slot(va, false) : nullptr;
   if (entry == nullptr || !pte_resident(*entry)) {
     debug::panic("vm: a frame taken from a page that may not lose one");
   }
   const uint64_t e = *entry;
+  const uint64_t pa = pte_addr(e);
+  frame::set_owner(pa, 0);
   *entry = (slot << pte::SlotShift) | pte::KindSwapped |
            (e & (pte::Quarantined | pte::Revocable | pte::CapGen));
   flush(va);
-  return pte_addr(e);
+  return pa;
 }
 
 uint64_t entry_locked(uint64_t va) {
@@ -886,20 +855,27 @@ uint64_t entry_locked(uint64_t va) {
   return slot != nullptr ? *slot : 0;
 }
 
-uint64_t next_resident_pageable_locked(uint64_t from) {
-  for (uint64_t va = next_used(from < DYNAMIC_BASE ? DYNAMIC_BASE : from);
-       va < BITMAP_BASE;) {
-    if (!is_pageable_locked(va)) {
-      va = next_used((va & ~(MEGAPAGE_SIZE - 1)) + MEGAPAGE_SIZE);
-      continue;
-    }
-    const Leaf leaf = find_leaf(va);
-    if (pte_resident(leaf.entry)) {
-      return va;
-    }
-    va = next_used(next_after(va, leaf));
+bool test_and_clear_accessed_locked(uint64_t va) {
+  uint64_t* slot = leaf_slot(va, false);
+  if (slot == nullptr || !pte_resident(*slot) || (*slot & pte::Accessed) == 0) {
+    return false;
   }
-  return 0;
+  *slot &= ~pte::Accessed;
+  flush(va);
+  return true;
+}
+
+bool mark_accessed_locked(uint64_t va) {
+  if (va < DYNAMIC_BASE || va >= BITMAP_BASE) {
+    return false;
+  }
+  uint64_t* slot = leaf_slot(va & ~(PAGE_SIZE - 1), false);
+  if (slot == nullptr || !pte_resident(*slot) || (*slot & pte::Accessed) != 0) {
+    return false;
+  }
+  *slot |= pte::Accessed;
+  flush(va);
+  return true;
 }
 
 #endif
@@ -1154,10 +1130,19 @@ bool check_fault(uint64_t va) {
   if (check_page_locked(va)) {
     return true;
   }
-  const uint64_t* slot = leaf_slot(va, false);
-  if (slot == nullptr || !pte_resident(*slot) ||
-      (*slot & pte::Quarantined) != 0 ||
-      (*slot & pte::CapGen) != s_generation) {
+  uint64_t* slot = leaf_slot(va, false);
+  if (slot == nullptr || !pte_resident(*slot)) {
+    return false;
+  }
+  // A quarantined page from the prior generation touched via a stale cap:
+  // scan it and move it to the current generation so the load can proceed.
+  if ((*slot & pte::Quarantined) != 0 && (*slot & pte::CapGen) != s_generation) {
+    revoke::scan(phys_view(pte_addr(*slot), PAGE_SIZE));
+    *slot ^= pte::CapGen;
+    flush(va);
+    return true;
+  }
+  if ((*slot & pte::CapGen) != s_generation) {
     return false;
   }
   flush(va);
@@ -1272,7 +1257,9 @@ void reclaim_quarantined() {
       // Its frame, if it has one (a pageable page may not), goes back to the
       // frame allocator; if it is in swap instead, its slot is free.
       if (pte_resident(leaf.entry)) {
-        frame::free(pte_addr(leaf.entry), 1);
+        const uint64_t pa = pte_addr(leaf.entry);
+        frame::set_owner(pa, 0);
+        frame::free(pa, 1);
       } else if (pte_kind(leaf.entry) == pte::KindSwapped) {
         slot_reclaimed_locked(pte_slot(leaf.entry));
       }
@@ -1317,6 +1304,205 @@ void release_held() {
 
 Capability bitmap_view() {
   return dynamic_view(BITMAP_BASE, DYNAMIC_TOP - BITMAP_BASE);
+}
+
+namespace {
+
+void mark_accessed_if_paging(uint64_t va) {
+#if defined(SIGNETOS_PAGING)
+  mark_accessed_locked(va);
+#else
+  (void)va;
+#endif
+}
+
+bool valid_user_cap(Capability cap, size_t len, uint64_t need_perms,
+                    bool caps) {
+  if (!capability_is_valid(cap) || sealing::is_sealed(cap) ||
+      !capability_has_perms(cap, need_perms)) {
+    return false;
+  }
+  const uint64_t base = capability_get_base(cap);
+  const uint64_t cap_len = capability_get_length(cap);
+  const uint64_t addr = capability_get_address(cap);
+  if (addr < base || addr - base > cap_len || cap_len - (addr - base) < len ||
+      addr > ~0ULL - len || addr < GIGAPAGE_SIZE) {
+    return false;
+  }
+  if (caps && ((addr & (sizeof(Capability) - 1)) != 0 ||
+               (len & (sizeof(Capability) - 1)) != 0)) {
+    return false;
+  }
+  return true;
+}
+
+bool check_user_range_locked(uint64_t addr, size_t len, uint64_t pte_perm,
+                             size_t* fresh_out) {
+  size_t fresh = 0;
+  uint64_t cur = addr & ~(PAGE_SIZE - 1);
+  const uint64_t last = (addr + len - 1) & ~(PAGE_SIZE - 1);
+  for (;;) {
+    const Leaf leaf = find_leaf(cur);
+    if (pte_resident(leaf.entry)) {
+      if ((leaf.entry & pte_perm) == 0) {
+        return false;
+      }
+    } else if (pte_kind(leaf.entry) == pte::KindFresh) {
+      fresh += 1;
+    } else {
+      return false;
+    }
+    if (cur == last) {
+      break;
+    }
+    cur += PAGE_SIZE;
+  }
+  if (fresh_out != nullptr) {
+    *fresh_out = fresh;
+  }
+  return true;
+}
+
+bool materialize_fresh_locked(uint64_t page) {
+  const uint64_t pa = frame::alloc(1);
+  if (pa == 0) {
+    return false;
+  }
+  volatile uint64_t* w =
+      reinterpret_cast<volatile uint64_t*>(phys_view(pa, PAGE_SIZE));
+  for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) {
+    w[i] = 0;
+  }
+  give_frame_locked(page, pa);
+  return true;
+}
+
+void copy_chunk(Capability dst, Capability src, size_t bytes, bool caps) {
+  if (caps) {
+    auto* d = reinterpret_cast<Capability*>(dst);
+    const auto* s = reinterpret_cast<const Capability*>(src);
+    for (size_t i = 0; i < bytes / sizeof(Capability); ++i) {
+      d[i] = s[i];
+    }
+  } else {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < bytes; ++i) {
+      d[i] = s[i];
+    }
+  }
+}
+
+void zero_chunk(Capability dst, size_t bytes, bool caps) {
+  if (caps) {
+    auto* d = reinterpret_cast<Capability*>(dst);
+    for (size_t i = 0; i < bytes / sizeof(Capability); ++i) {
+      d[i] = nullptr;
+    }
+  } else {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < bytes; ++i) {
+      d[i] = 0;
+    }
+  }
+}
+
+bool copy_checked(Capability dst, Capability src, size_t len, bool caps,
+                  bool dst_user, bool src_user) {
+  if (len == 0) {
+    return true;
+  }
+  if (!is_initialized()) {
+    return false;
+  }
+  const uint64_t src_need = perms::Load | (caps ? perms::LoadCapability : 0);
+  const uint64_t dst_need = perms::Store | (caps ? perms::StoreCapability : 0);
+  if (src_user && !valid_user_cap(src, len, src_need, caps)) {
+    return false;
+  }
+  if (dst_user && !valid_user_cap(dst, len, dst_need, caps)) {
+    return false;
+  }
+  const uint64_t src_addr = capability_get_address(src);
+  const uint64_t dst_addr = capability_get_address(dst);
+  if (caps && ((src_addr | dst_addr | len) & (sizeof(Capability) - 1)) != 0) {
+    return false;
+  }
+  Locked hold(s_lock);
+  size_t fresh_dst = 0;
+  if (src_user && !check_user_range_locked(src_addr, len, pte::Read, nullptr)) {
+    return false;
+  }
+  if (dst_user &&
+      !check_user_range_locked(dst_addr, len, pte::Write, &fresh_dst)) {
+    return false;
+  }
+  if (fresh_dst != 0 &&
+      frame::free_pages() < reserve_frames_count() + fresh_dst) {
+    return false;
+  }
+  for (size_t off = 0; off < len;) {
+    const uint64_t s_va = src_addr + off;
+    const uint64_t d_va = dst_addr + off;
+    const uint64_t s_page = s_va & ~(PAGE_SIZE - 1);
+    const uint64_t d_page = d_va & ~(PAGE_SIZE - 1);
+    size_t chunk = len - off;
+    if (src_user) {
+      const size_t rem = PAGE_SIZE - (s_va & (PAGE_SIZE - 1));
+      if (rem < chunk) chunk = rem;
+    }
+    if (dst_user) {
+      const size_t rem = PAGE_SIZE - (d_va & (PAGE_SIZE - 1));
+      if (rem < chunk) chunk = rem;
+    }
+    const bool s_fresh =
+        src_user && pte_kind(find_leaf(s_page).entry) == pte::KindFresh;
+    const bool d_fresh =
+        dst_user && pte_kind(find_leaf(d_page).entry) == pte::KindFresh;
+    if (s_fresh) {
+      if (!d_fresh) {
+        if (dst_user) {
+          check_page_locked(d_page);
+          mark_accessed_if_paging(d_page);
+        }
+        zero_chunk(capability_set_address(dst, d_va), chunk, caps);
+      }
+    } else {
+      if (src_user) {
+        check_page_locked(s_page);
+        mark_accessed_if_paging(s_page);
+      }
+      if (d_fresh) {
+        if (!materialize_fresh_locked(d_page)) {
+          return false;
+        }
+      } else if (dst_user) {
+        check_page_locked(d_page);
+        mark_accessed_if_paging(d_page);
+      }
+      copy_chunk(capability_set_address(dst, d_va),
+                 capability_set_address(src, s_va), chunk, caps);
+    }
+    off += chunk;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool copy_from_user(void* dst, Capability src, size_t len, bool caps) {
+  return copy_checked(dst, src, len, caps, /*dst_user=*/false,
+                      /*src_user=*/true);
+}
+
+bool copy_to_user(Capability dst, const void* src, size_t len, bool caps) {
+  return copy_checked(dst, const_cast<void*>(src), len, caps, /*dst_user=*/true,
+                      /*src_user=*/false);
+}
+
+bool copy_user(Capability dst, Capability src, size_t len, bool caps) {
+  return copy_checked(dst, src, len, caps, /*dst_user=*/true,
+                      /*src_user=*/true);
 }
 
 size_t table_pages() {

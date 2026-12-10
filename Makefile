@@ -138,11 +138,9 @@ endif
 # paging's, and do nothing without it.
 PAGING ?= 1
 
-# SWAP_HASH=1 (the default): the kernel keeps a BLAKE2b-256 digest of every
-# page it sends to disk and refuses a copy that comes back different, so
-# `blk` cannot change a page or have a capability built that was not there
-# (vm.hpp, PAGING). SWAP_HASH=0 drops it, and trusts `blk` with those.
-SWAP_HASH ?= 1
+# SWAP_HASH=1: keep a BLAKE2b-256 digest of every swapped page and refuse
+# tampered copies on swap-in. Off by default.
+SWAP_HASH ?= 0
 
 # PAGE_TEST=1 builds in sys_page_test, which the shell's `pagetest` needs:
 # the kernel's paging counters, and sending chosen pages to swap. Off by

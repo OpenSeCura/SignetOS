@@ -1008,16 +1008,16 @@ extern "C" int64_t compartment_main(Capability arg) {
                                 ? board.virtio_irq[blk_if.slot]
                                 : 0;
     const Capability blk_wait = route_irq(source);
-    const Capability s_block = lookup("sched.block");
-    const Capability s_wake = lookup("sched.wake");
+    const Capability s_futex_wait = lookup("sched.futex_wait");
+    const Capability s_futex_wake = lookup("sched.futex_wake");
     const Capability s_lock_wait = lookup("sched.lock_wait");
     const Capability s_lock_wake = lookup("sched.lock_wake");
     int64_t st = init::BLK_BAD_REQUEST;
-    if (sealing::is_sealed_as(OType::EntryPoint, s_block) &&
-        sealing::is_sealed_as(OType::EntryPoint, s_wake)) {
-      st = ::signetos::user::invoke<int64_t>(invoke, blk.sentry, s_block,
-                                             s_wake, s_lock_wait, s_lock_wake,
-                                             blk_wait);
+    if (sealing::is_sealed_as(OType::EntryPoint, s_futex_wait) &&
+        sealing::is_sealed_as(OType::EntryPoint, s_futex_wake)) {
+      st = ::signetos::user::invoke<int64_t>(invoke, blk.sentry, s_futex_wait,
+                                             s_futex_wake, s_lock_wait,
+                                             s_lock_wake, blk_wait);
     }
     if (st != init::BLK_OK ||
         !sealing::is_sealed_as(OType::EntryPoint, blk_wait)) {
@@ -1269,29 +1269,28 @@ extern "C" int64_t compartment_main(Capability arg) {
     node.count = 100'000;  // period, us
     const Capability pager_quota = L.tmem_quota(64 * 1024);
     const Capability pager_node = L.sched_node(node);
-    const Capability pager =
-        capability_is_valid(pager_quota)
-            ? thread_create(pager_quota, 32 * 1024, blk_if.paging, nullptr)
-            : nullptr;
-    const bool running =
-        capability_is_valid(pager) && capability_is_valid(pager_node) &&
+    Capability pager_futex = nullptr;
+    using FnSetup = decltype(&sys_page_setup);
+    const bool ready =
+        capability_is_valid(pager_quota) && capability_is_valid(pager_node) &&
         capability_is_valid(sched_thread_register) &&
+        syscall::call<FnSetup>(invoke, gate_page_setup, L.mem_quota,
+                               static_cast<size_t>(blk_if.swap_pages),
+                               bounded(&pager_futex)) ==
+            static_cast<uint64_t>(Status::Ok);
+    const Capability pager =
+        ready ? thread_create(pager_quota, 32 * 1024, blk_if.paging,
+                              pager_futex)
+              : nullptr;
+    const bool on =
+        ready && capability_is_valid(pager) &&
         ::signetos::user::invoke<int64_t>(invoke, sched_thread_register, pager,
                                           pager_node) > 0;
-    using FnSetup = decltype(&sys_page_setup);
-    const bool on =
-        running &&
-        syscall::call<FnSetup>(invoke, gate_page_setup,
-                               static_cast<size_t>(blk_if.swap_pages)) ==
-            static_cast<uint64_t>(Status::Ok);
     if (on) {
       L.say_dec("[init]     Paging on: ",
                 blk_if.swap_pages * vm::PAGE_SIZE / (1024 * 1024),
                 " MiB of swap\n");
     } else {
-      if (running) {
-        ::signetos::user::invoke<int64_t>(invoke, blk_if.paging_stop);
-      }
       say("[init]     WARNING: paging is off; all memory stays in RAM\n");
     }
   }

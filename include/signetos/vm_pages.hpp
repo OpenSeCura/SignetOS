@@ -45,31 +45,19 @@ bool check_page_locked(uint64_t va);
 
 #if defined(SIGNETOS_PAGING)
 
-// The leaf entry of pool page `va`: 0 if it is free.
 uint64_t entry_locked(uint64_t va);
-
-// Whether `va` is in a region of pageable memory (vm.hpp, PAGES).
-bool is_pageable_locked(uint64_t va);
-
-// The first page at or above page address `from` that is pageable memory
-// with a frame, or 0 if there is none.
-uint64_t next_resident_pageable_locked(uint64_t from);
-
-// Takes the frame of `va`, a resident page of pageable memory, away and
-// returns it, leaving the page Swapped in `slot`: the caller saves there
-// what the frame holds, then frees it.
 uint64_t take_frame_locked(uint64_t va, uint64_t slot);
+bool test_and_clear_accessed_locked(uint64_t va);
+bool mark_accessed_locked(uint64_t va);
 
-// paging.cpp's: the page that was Swapped in `slot` has been reclaimed, so
-// the slot holds nothing.
 void slot_reclaimed_locked(uint64_t slot);
-
-// paging.cpp's: how many slots of swap there are; 0 until paging is set up.
 size_t swap_slots();
+size_t reserve_frames_count();
 
 #else
 
-inline void slot_reclaimed_locked(uint64_t) {}  // no page is ever Swapped
+inline void slot_reclaimed_locked(uint64_t) {}
+inline size_t reserve_frames_count() { return 0; }
 
 #endif
 

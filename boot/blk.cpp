@@ -179,8 +179,8 @@ constexpr size_t BUF_MIN = init::DMA_BUF_RUN_STATUS + 1;
 // --- state -----------------------------------------------------------------------
 Capability s_gate_invoke = nullptr;
 Capability s_uart = nullptr;
-Capability s_sched_block = nullptr;
-Capability s_sched_wake = nullptr;
+Capability s_futex_wait = nullptr;
+Capability s_futex_wake = nullptr;
 Capability s_lock_wait = nullptr;
 Capability s_lock_wake = nullptr;
 Capability s_irq_wait = nullptr;  // the device's `sched.irq_wait`; null: poll
@@ -407,44 +407,66 @@ extern "C" int64_t blk_write_entry(Capability buf, uint64_t sector,
 
 #if defined(SIGNETOS_PAGING)
 
-// PAGING: the pager's thread, until blk_paging_stop_entry.
-extern "C" uint64_t blk_paging_entry(Capability) {
+extern "C" uint64_t blk_paging_entry(Capability futex_cap) {
+  if (!capability_is_valid(futex_cap) || sealing::is_sealed(futex_cap) ||
+      !capability_has_perms(futex_cap, perms::Load)) {
+    return 0;
+  }
+  const uint64_t fbase = capability_get_base(futex_cap);
+  const uint64_t flen = capability_get_length(futex_cap);
+  const uint64_t faddr = capability_get_address(futex_cap);
+  if (faddr < fbase || (faddr - fbase) > flen ||
+      (flen - (faddr - fbase)) < sizeof(vm::PagerFutex)) {
+    return 0;
+  }
+  const auto* futex = reinterpret_cast<const vm::PagerFutex*>(futex_cap);
+
   using FnNext = decltype(&sys_page_next);
   using FnDone = decltype(&sys_page_done);
   const Capability buf = capability_set_bounds(
       reinterpret_cast<Capability>(data()), init::BLK_XFER_BYTES);
+  auto wake_page_slot = [futex](uint64_t slot) {
+    if (slot < vm::PAGE_FUTEX_SLOTS) {
+      futex_wake(s_gate_invoke, s_futex_wake, &futex->page_ready[slot], ~0ULL);
+    }
+  };
   while (s_swap_pages != 0 &&
          !__atomic_load_n(&s_paging_stop, __ATOMIC_ACQUIRE)) {
+    const uint64_t seen =
+        __atomic_load_n(&futex->pager_work, __ATOMIC_ACQUIRE);
     const int64_t taken = lock(s_gate_invoke, s_lock_wait, &s_lock);
     if (taken == init::SCHED_OWNER_DEAD) {
       recover();
     }
-    bool worked = false;
+    bool idle = true;
+    uint64_t wake_slot = vm::PAGE_FUTEX_SLOTS;
     if (taken == init::SCHED_OK || taken == init::SCHED_OWNER_DEAD) {
-      const uint64_t job =
-          syscall::call<FnNext>(s_gate_invoke, rw_table()[SLOT_SYS_PAGE_NEXT], buf);
+      const uint64_t job = syscall::call<FnNext>(
+          s_gate_invoke, rw_table()[SLOT_SYS_PAGE_NEXT], buf);
       const uint64_t op = job & vm::PAGE_OP_MASK;
       const uint64_t slot = job >> vm::PAGE_SLOT_SHIFT;
-      if (op == vm::PAGE_WAKE) {
-        worked = true;  // `slot` is the tid of a thread whose page is in
-        invoke<int64_t>(s_gate_invoke, s_sched_wake, slot);
-      } else if (op != vm::PAGE_NONE && slot < s_swap_pages) {
-        worked = true;
-        // Until it works: a page going out is in `buf` and nowhere else.
-        while (transfer(op == vm::PAGE_READ ? BLK_T_IN : BLK_T_OUT,
-                        s_swap_base + (slot * SECTORS_PER_PAGE)) !=
-               init::BLK_OK) {
-        }
-        syscall::call<FnDone>(s_gate_invoke, rw_table()[SLOT_SYS_PAGE_DONE], buf);
+      if (op == vm::PAGE_READY) {
+        idle = false;
+        wake_slot = slot;
+      } else if (op != vm::PAGE_NONE) {
+        idle = false;
+        const bool ok =
+            slot < s_swap_pages &&
+            transfer(op == vm::PAGE_READ ? BLK_T_IN : BLK_T_OUT,
+                     s_swap_base + (slot * SECTORS_PER_PAGE)) == init::BLK_OK;
+        wake_slot = syscall::call<FnDone>(
+            s_gate_invoke, rw_table()[SLOT_SYS_PAGE_DONE], buf,
+            ok ? 1ULL : 0ULL);
       }
       unlock(s_gate_invoke, s_lock_wake, &s_lock);
     }
-    if (!worked && invoke<int64_t>(s_gate_invoke, s_sched_block,
-                                   PAGER_IDLE_US) == init::SCHED_KILLED) {
+    wake_page_slot(wake_slot);
+    if (idle && futex_wait(s_gate_invoke, s_futex_wait, &futex->pager_work,
+                           seen, PAGER_IDLE_US) == init::SCHED_KILLED) {
       break;
     }
   }
-  return 0;  // the thread ends
+  return 0;
 }
 
 extern "C" int64_t blk_paging_stop_entry() {
@@ -460,17 +482,17 @@ namespace {
 // `wake`, `lock_wait`, `lock_wake`), now that there is a scheduler, and the
 // device's `irq_wait`, if its interrupt is routed. Nothing else reaches our
 // sentry, so the entries are taken on the strength of their shape alone.
-int64_t bind_sched(Capability block_ep, Capability wake_ep,
+int64_t bind_sched(Capability futex_wait_ep, Capability futex_wake_ep,
                    Capability lock_wait_ep, Capability lock_wake_ep,
                    Capability irq_wait_ep) {
-  if (!sealing::is_sealed_as(OType::EntryPoint, block_ep) ||
-      !sealing::is_sealed_as(OType::EntryPoint, wake_ep) ||
+  if (!sealing::is_sealed_as(OType::EntryPoint, futex_wait_ep) ||
+      !sealing::is_sealed_as(OType::EntryPoint, futex_wake_ep) ||
       !sealing::is_sealed_as(OType::EntryPoint, lock_wait_ep) ||
       !sealing::is_sealed_as(OType::EntryPoint, lock_wake_ep)) {
     return init::BLK_BAD_REQUEST;
   }
-  s_sched_block = block_ep;
-  s_sched_wake = wake_ep;
+  s_futex_wait = futex_wait_ep;
+  s_futex_wake = futex_wake_ep;
   s_lock_wait = lock_wait_ep;
   s_lock_wake = lock_wake_ep;
   if (sealing::is_sealed_as(OType::EntryPoint, irq_wait_ep)) {

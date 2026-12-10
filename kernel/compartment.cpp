@@ -359,24 +359,20 @@ Capability create(Capability mem_quota, Capability initial_capabilities,
   slot[SLOT_SELF] = handle;  // so code inside can name its own domain
 
   if (seed_count != 0) {
-    // Read here, so in RAM while they are (vm.hpp, PAGING, KERNEL ACCESS); if
-    // they are not, the creator touches them and calls again. From the base,
-    // which is what was counted and held.
-    const vm::ResidentHold hold(capability_get_base(initial_capabilities),
-                                seed_count * CAP_BYTES);
-    if (!hold.ok()) {
+    const Capability seeds = capability_set_address(
+        initial_capabilities, capability_get_base(initial_capabilities));
+    if (!vm::copy_from_user(&slot[RW_SLOT_SEED_BASE], seeds,
+                            seed_count * CAP_BYTES, /*caps=*/true)) {
       c->flags = 0;
       c->self_page = nullptr;
       quota::owe(mem_quota, vm::free_pages(page));
       return fail_with(out_status, Status::NotInRange);
     }
-    const Capability* seeds = reinterpret_cast<const Capability*>(
-        capability_set_address(initial_capabilities,
-                               capability_get_base(initial_capabilities)));
     for (size_t i = 0; i < seed_count; ++i) {
-      const Capability seed = seeds[i];
-      slot[RW_SLOT_SEED_BASE + i] =
-          inspect::is_user_code(seed) ? capability_clear_tag(seed) : seed;
+      if (inspect::is_user_code(slot[RW_SLOT_SEED_BASE + i])) {
+        slot[RW_SLOT_SEED_BASE + i] =
+            capability_clear_tag(slot[RW_SLOT_SEED_BASE + i]);
+      }
     }
   }
 
@@ -784,37 +780,17 @@ Capability cow(Capability comp, Capability mem_quota, Capability src_memory,
     return fail_with(out_status, Status::NotInRange);
   }
 
-  const uint64_t first_page = src_addr & ~(vm::PAGE_SIZE - 1);
-  const uint64_t end_addr = src_addr + len;
-  for (uint64_t va = first_page; va < end_addr; va += vm::PAGE_SIZE) {
-    constexpr uint64_t kNeeded = vm::pte::Valid | vm::pte::Read;
-    if ((vm::leaf_flags(va) & kNeeded) != kNeeded) {
-      return fail_with(out_status, Status::InvalidRange);
-    }
-  }
-
   Capability dst = allocate(comp, mem_quota, len, 0, out_status);
   if (!capability_is_valid(dst)) {
     return nullptr;
   }
 
-  if ((src_addr & (CAP_BYTES - 1)) == 0 &&
-      capability_has_perms(src_memory, perms::LoadCapability)) {
-    // The copy loads every capability in the source (revoke.hpp, KERNEL
-    // LOADS).
-    revoke::check(src_addr, len);
-    const auto* src_caps = reinterpret_cast<const Capability*>(src_memory);
-    auto* dst_caps = reinterpret_cast<Capability*>(dst);
-    const size_t n_caps = len / CAP_BYTES;
-    for (size_t i = 0; i < n_caps; ++i) {
-      dst_caps[i] = src_caps[i];
-    }
-  } else {
-    const auto* src_bytes = reinterpret_cast<const uint8_t*>(src_memory);
-    auto* dst_bytes = reinterpret_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) {
-      dst_bytes[i] = src_bytes[i];
-    }
+  const bool copy_caps =
+      (src_addr & (CAP_BYTES - 1)) == 0 &&
+      capability_has_perms(src_memory, perms::LoadCapability);
+  if (!vm::copy_user(dst, src_memory, len, copy_caps)) {
+    deallocate(comp, mem_quota, dst);
+    return fail_with(out_status, Status::InvalidRange);
   }
 
   return dst;

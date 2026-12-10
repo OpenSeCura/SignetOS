@@ -95,16 +95,9 @@ static bool can_store_at(Capability where) {
   return true;
 }
 
-// Stores `value` at `where`, which `can_store_at` accepted, if it is in RAM
-// (vm.hpp, KERNEL ACCESS). Stores nothing and returns false if it is not.
 static bool store_at(Capability where, Capability value) {
-  const vm::ResidentHold hold(capability_get_address(where), sizeof(Capability));
-  if (!hold.ok()) {
-    return false;
-  }
   inspect::assert_user_capability(value, "syscall::store_at");
-  *reinterpret_cast<Capability*>(where) = value;
-  return true;
+  return vm::copy_to_user(where, &value, sizeof(Capability), /*caps=*/true);
 }
 
 void init() {
@@ -322,17 +315,30 @@ extern "C" uint64_t sys_trap_install(capability_thread_t thread) {
 // --- Paging ------------------------------------------------------------------
 #if defined(SIGNETOS_PAGING)
 
-extern "C" uint64_t sys_page_setup(size_t slots) {
-  return static_cast<uint64_t>(::signetos::vm::setup_paging(slots));
+extern "C" uint64_t sys_page_setup(capability_quota_vm_t mem_quota,
+                                   size_t slots, capability_data_t out_futex) {
+  if (!::signetos::syscall::can_store_at(out_futex) ||
+      !::signetos::syscall::store_at(out_futex, nullptr)) {
+    return static_cast<uint64_t>(::signetos::Status::InvalidCapability);
+  }
+  ::signetos::Capability futex = nullptr;
+  const ::signetos::Status st =
+      ::signetos::vm::setup_paging(mem_quota, slots, &futex);
+  if (st != ::signetos::Status::Ok) {
+    return static_cast<uint64_t>(st);
+  }
+  if (!::signetos::syscall::store_at(out_futex, futex)) {
+    return static_cast<uint64_t>(::signetos::Status::InvalidRange);
+  }
+  return static_cast<uint64_t>(::signetos::Status::Ok);
 }
 
 extern "C" uint64_t sys_page_next(capability_data_t buf) {
-  return ::signetos::vm::page_next(buf, ::signetos::thread::current_tid());
+  return ::signetos::vm::page_next(buf);
 }
 
-extern "C" uint64_t sys_page_done(capability_data_t buf) {
-  ::signetos::vm::page_done(buf);
-  return 0;
+extern "C" uint64_t sys_page_done(capability_data_t buf, uint64_t ok) {
+  return ::signetos::vm::page_done(buf, ok != 0);
 }
 
 extern "C" uint64_t sys_page_test(uint64_t op, capability_t cap) {

@@ -265,9 +265,10 @@ inline uint64_t self_tid() {
 
 // `word` as the scheduler takes it: its eight bytes, read-only (Load).
 // The scheduler never writes to a compartment's lock word.
-inline Capability lock_word_cap(uint64_t* word) {
-  Capability cap = capability_set_bounds(reinterpret_cast<Capability>(word),
-                                         sizeof(uint64_t));
+inline Capability lock_word_cap(const uint64_t* word) {
+  Capability cap = capability_set_bounds(
+      reinterpret_cast<Capability>(const_cast<uint64_t*>(word)),
+      sizeof(uint64_t));
   return capability_and_perms(cap, perms::Load);
 }
 
@@ -343,14 +344,14 @@ inline void unlock(Capability invoke_gate, Capability lock_wake,
 }
 
 inline int64_t futex_wait(Capability invoke_gate, Capability gate,
-                          uint64_t* word, uint64_t expected,
+                          const uint64_t* word, uint64_t expected,
                           uint64_t timeout_us = 0) {
   return invoke<int64_t>(invoke_gate, gate, lock_word_cap(word), expected,
                          timeout_us);
 }
 
 inline int64_t futex_wake(Capability invoke_gate, Capability gate,
-                          uint64_t* word, uint64_t max_count = 1) {
+                          const uint64_t* word, uint64_t max_count = 1) {
   return invoke<int64_t>(invoke_gate, gate, lock_word_cap(word), max_count);
 }
 
