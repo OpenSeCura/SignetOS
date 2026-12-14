@@ -69,17 +69,9 @@ struct alignas(16) Cpu {
   Capability trap_stack;      // +32: per-hart 16 KiB kernel stack top
   Capability scratch;         // +48: 1-slot scratch for `ct1` on trap entry
   ThreadState* current;       // thread this hart is running; null in host context
-  // This hart's interrupt handler (THE INTERRUPT HANDLER), held by this hart
-  // from `install_handler` on; null if none, or once it has ended.
-  ThreadState* handler;
-  // The thread the handler was woken for, still this hart's: non-null
-  // exactly while the handler runs.
-  ThreadState* interrupted;
+  ThreadState* runner;        // thread waiting inside `sys_thread_run`; null if none
   uint64_t hart_id;
-  // Where in the handler's stack its `sys_trap_wait` wants the next
-  // `irq::Event`; 0 before its first wait.
-  uint64_t event_addr;
-  // Host context's own spill area (used while `current == nullptr`).
+  uint64_t event_addr;        // address on `runner`'s stack for the stop `irq::Event`
   trap::TrapFrame host_spill;
 };
 static_assert(offsetof(Cpu, spill) == CPU_SPILL);
@@ -414,8 +406,6 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   frame->sp = user_sp;
   frame->gp = entry_table;
   frame->t[0] = hw_sentry;
-  frame->t[2] = reinterpret_cast<Capability>(
-      static_cast<uintptr_t>(MSTATUS_MIE));
   frame->a[0] = initial_arg;
   __asm__ volatile("auipcc %0, 0" : "=C"(frame->mepcc));
   frame->mepcc = capability_set_address(
@@ -470,15 +460,76 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
   return handle;
 }
 
-extern "C" void __signetos_thread_dispatch(Capability thread_handle,
+static uint64_t event_addr(ThreadState* h, Capability event) {
+  const uint64_t a = capability_get_address(event);
+  const uint64_t end = a + sizeof(irq::Event);
+  const uint64_t base = capability_get_base(event);
+  const uint64_t s_base = capability_get_base(h->stack_alloc);
+  if (!capability_is_valid(event) || __builtin_cheri_sealed_get(event) ||
+      !capability_has_perms(event, perms::Store) || a % 8 != 0 || end < a ||
+      a < base || end - base > capability_get_length(event) || a < s_base ||
+      end - s_base > capability_get_length(h->stack_alloc)) {
+    return 0;
+  }
+  return a;
+}
+
+static void write_event(ThreadState* r, uint64_t addr, irq::Event ev) {
+  if (addr != 0) {
+    *reinterpret_cast<irq::Event*>(
+        capability_set_address(r->stack_alloc, addr)) = ev;
+  }
+}
+
+[[noreturn]] static void leave_to_runner(Cpu* c, uint64_t cause, uint64_t aux,
+                                         uint64_t aux2) {
+  irq::disarm();
+  ThreadState* r = fresh(c->runner);
+  const uint64_t addr = c->event_addr;
+  c->runner = nullptr;
+  c->event_addr = 0;
+  write_event(r, addr, irq::Event{cause, aux, aux2});
+  resume(r);
+}
+
+extern "C" void __signetos_thread_dispatch(Capability thread_handle, uint64_t,
+                                           uint64_t,
                                            trap::TrapFrame* saved_frame) {
-  // A refused switch comes back here with the Status in the caller's `a0`,
-  // and the assembly resumes the caller at once. A switch that is made never
-  // comes back: it leaves through `resume`, already on this hart's `trap_stack`.
+  ThreadState* t = unseal_thread(thread_handle);
+  if (t == nullptr || !capability_has_perms(thread_handle, perms::Load) ||
+      !take(t)) {
+    saved_frame->a[0] = reinterpret_cast<Capability>(
+        static_cast<uintptr_t>(Status::InvalidCapability));
+    return;
+  }
+  saved_frame->a[0] = nullptr;
+  debug::trace_switch(0, t->tid);
+  resume(t);
+}
+
+extern "C" void __signetos_thread_run(Capability thread_handle,
+                                      uint64_t deadline, Capability event,
+                                      trap::TrapFrame* saved_frame) {
   auto refuse = [&](Status s) {
     saved_frame->a[0] =
         reinterpret_cast<Capability>(static_cast<uintptr_t>(s));
   };
+
+  Cpu* c = cpu();
+  ThreadState* r = c->current;
+  const uint64_t addr =
+      (r != nullptr && c->runner == nullptr) ? event_addr(r, event) : 0;
+  if (addr == 0) {
+    return refuse(Status::InvalidCapability);
+  }
+
+  if (thread_handle == nullptr) {
+    const uint64_t cause = irq::wait_idle(deadline);
+    fresh(r);
+    write_event(r, addr, irq::Event{cause, 0, 0});
+    saved_frame->a[0] = nullptr;
+    return;
+  }
 
   ThreadState* t = unseal_thread(thread_handle);
   if (t == nullptr) {
@@ -487,140 +538,49 @@ extern "C" void __signetos_thread_dispatch(Capability thread_handle,
   if (!capability_has_perms(thread_handle, perms::Load)) {
     return refuse(Status::InsufficientPermission);
   }
-  Cpu* c = cpu();
-  ThreadState* prev = c->current;
-  // While an interrupt is handled the interrupted thread is still this
-  // hart's: the handler leaves through `sys_trap_wait`, which settles it.
-  if (c->interrupted != nullptr) {
-    return refuse(Status::InvalidCapability);
-  }
   if (!take(t)) {
     return refuse(Status::InvalidCapability);
   }
 
-  // What the outgoing context sees in `a0` when it is resumed: 0, i.e.
-  // `Status::Ok`, never the handle it passed in.
   saved_frame->a[0] = nullptr;
-
-  // Save `prev`'s trusted stack cursor and release `prev`. Because we are
-  // already running on this hart's `trap_stack`, another hart may safely take
-  // `prev` immediately after `release(prev)`.
-  const uint64_t prev_tid = prev != nullptr ? prev->tid : 0;
-  if (prev != nullptr) {
-    prev->kernel_sp = c->ksp;
-    c->current = nullptr;
-    release(prev);
-  }
-
-  // Only once the switch is committed, so a refused handle never shows up
-  // (TRACE_SWITCH=1 builds only).
-  debug::trace_switch(prev_tid, t->tid);
+  r->kernel_sp = c->ksp;
+  c->runner = r;
+  c->event_addr = addr;
+  irq::arm(deadline);
+  debug::trace_switch(r->tid, t->tid);
   resume(t);
 }
 
-// Where `sys_trap_wait`'s `event` points, if the kernel may write an
-// `irq::Event` there when the handler is next woken: through a capability
-// the handler may store through, into its own stack, which is resident and
-// nobody else's for as long as the handler lives. 0 if not.
-static uint64_t event_addr(ThreadState* h, Capability event) {
-  const uint64_t a = capability_get_address(event);
-  const uint64_t end = a + sizeof(irq::Event);
-  const uint64_t base = capability_get_base(event);
-  const uint64_t s_base = capability_get_base(h->stack_alloc);
-  if (!capability_is_valid(event) || __builtin_cheri_sealed_get(event) ||
-      !capability_has_perms(event, perms::Store) || a % 8 != 0 ||
-      a < base || end > base + capability_get_length(event) || a < s_base ||
-      end > s_base + capability_get_length(h->stack_alloc)) {
-    return 0;
-  }
-  return a;
-}
-
-Status install_handler(Capability thread_handle) {
-  ThreadState* t = unseal_thread(thread_handle);
-  if (t == nullptr ||
-      !capability_has_perms(thread_handle, perms::Load | perms::Store)) {
-    return Status::InvalidCapability;
-  }
+extern "C" void __signetos_thread_yield(uint64_t, uint64_t, uint64_t,
+                                        trap::TrapFrame* saved_frame) {
   Cpu* c = cpu();
-  if (c->handler != nullptr) {
-    return Status::Busy;
-  }
-  // Only a thread that has never run, held by this hart from now on: the
-  // compare-and-swap `take` uses, so nothing else can take it.
-  uint32_t old = __atomic_load_n(&t->flags, __ATOMIC_RELAXED);
-  do {
-    if ((old & (FLAG_RUNNING | FLAG_EXITED | FLAG_STARTED)) != 0) {
-      return Status::InvalidCapability;
-    }
-  } while (!__atomic_compare_exchange_n(&t->flags, &old,
-                                        old | FLAG_RUNNING | FLAG_STARTED,
-                                        false, __ATOMIC_ACQUIRE,
-                                        __ATOMIC_RELAXED));
-  // Its entry runs masked, as the handler must (`create`, `__thread_start`).
-  reinterpret_cast<trap::TrapFrame*>(t->spill)->t[2] = nullptr;
-  c->handler = t;
-  c->event_addr = 0;
-  return Status::Ok;
-}
-
-bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux,
-                  uint64_t aux2) {
-  Cpu* c = cpu();
-  ThreadState* h = fresh(c->handler);
   ThreadState* t = c->current;
-  // The handler waits whenever it is not handling one (it runs masked).
-  if (h == nullptr || t == nullptr || c->interrupted != nullptr) {
-    return false;
-  }
-
-  // `t`'s registers are already in `t->spill` (`frame`); record its `mstatus`
-  // (MPIE = the MIE `t` resumes with) and preserve its trusted stack cursor.
-  __asm__ volatile("csrr %0, mstatus" : "=r"(frame->mstatus));
-  t->kernel_sp = c->ksp;
-  c->interrupted = t;
-  if (c->event_addr != 0) {
-    *reinterpret_cast<irq::Event*>(
-        capability_set_address(h->stack_alloc, c->event_addr)) =
-        irq::Event{cause, t->tid, aux, aux2};
-  }
-  resume(h);
-}
-
-extern "C" void __signetos_trap_wait(Capability next,
-                                    trap::TrapFrame* saved_frame,
-                                    Capability event) {
-  // Only the handler, between being woken and waiting again: the interrupted
-  // thread is this hart's exactly then, and the handler is the one running.
-  Cpu* c = cpu();
-  ThreadState* h = c->current;
-  ThreadState* parked = c->interrupted;
-  const uint64_t addr = parked != nullptr ? event_addr(h, event) : 0;
-  if (addr == 0) {
+  if (c->runner == nullptr || t == nullptr) {
     saved_frame->a[0] = reinterpret_cast<Capability>(
         static_cast<uintptr_t>(Status::InvalidCapability));
     return;
   }
+  saved_frame->a[0] = nullptr;
+  t->kernel_sp = c->ksp;
+  c->current = nullptr;
+  release(t);
+  leave_to_runner(c, trap::TRAP_YIELD, 0, 0);
+}
 
-  // Park the handler in its spill area where the next interrupt resumes it,
-  // still this hart's, so nothing else can switch to it.
-  saved_frame->a[0] = nullptr;  // Status::Ok, when it is woken
-  h->kernel_sp = c->ksp;
-  c->event_addr = addr;
-  c->interrupted = nullptr;
+bool has_runner() { return cpu()->runner != nullptr; }
 
-  // The handler's choice if it can run (a live thread it may switch to:
-  // Permit_Load, as for `sys_thread_switch`), otherwise the thread it was
-  // woken for.
-  ThreadState* n = unseal_thread(next);
-  if (n == nullptr || !capability_has_perms(next, perms::Load) || !take(n)) {
-    n = parked;
-  } else {
-    const uint64_t parked_tid = parked->tid;
-    release(parked);
-    debug::trace_switch(parked_tid, n->tid);
+bool return_to_runner(trap::TrapFrame* frame, uint64_t cause, uint64_t aux,
+                      uint64_t aux2) {
+  Cpu* c = cpu();
+  ThreadState* t = c->current;
+  if (c->runner == nullptr || t == nullptr) {
+    return false;
   }
-  resume(n);
+  __asm__ volatile("csrr %0, mstatus" : "=r"(frame->mstatus));
+  t->kernel_sp = c->ksp;
+  c->current = nullptr;
+  release(t);
+  leave_to_runner(c, cause, aux, aux2);
 }
 
 void exit(int exit_status) {
@@ -635,22 +595,12 @@ void exit(int exit_status) {
   c->spill = host_spill_cap(c);
   c->ksp = nullptr;
   set_utidc(c->hart_id, 0);
-
-  ThreadState* next = nullptr;
-  // The interrupt handler ending (its entry returned, or it was unwound or
-  // killed): this hart has none from now on, and carries on with the thread
-  // it was woken for.
-  if (t == c->handler) {
-    next = fresh(c->interrupted);
-    c->handler = nullptr;
-    c->interrupted = nullptr;
-    c->event_addr = 0;
-  }
   teardown_thread(t);
-  if (next != nullptr) {
-    resume(next);
+
+  if (c->runner != nullptr) {
+    leave_to_runner(c, trap::TRAP_EXIT, static_cast<uint64_t>(exit_status), 0);
   }
-  c->host_spill.a[0] = nullptr;  // Status::Ok
+  c->host_spill.a[0] = nullptr;
   __asm__ volatile("csrc mstatus, %0"
                    :
                    : "r"(static_cast<uint64_t>(MSTATUS_MPIE)));

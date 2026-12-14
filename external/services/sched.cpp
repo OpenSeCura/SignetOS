@@ -19,170 +19,10 @@
 /*
  * sched.cpp - SignetOS User-Space CPU Bandwidth Scheduler Compartment
  *
- * The kernel holds no scheduling state: it provides `sys_thread_switch`, a
- * periodic tick, and re-dispatches this compartment's dispatcher thread
- * whenever a thread exits. Every interrupt comes here (irq.hpp): it wakes a
- * thread of this compartment's (thread.hpp, THE INTERRUPT HANDLER).
- *
- * OBJECTS
- *   quota_sched   One page per node, paid for by the caller's `node_funding`
- *                 VM quota. Handles are hardware-sealed with
- * `OType::QuotaSched`. There is one kind: whoever holds it can derive from the
- * node, register threads on it and query it. Destroying a node takes its
- * parent's handle (DESTROYING). ThreadRec     Registered thread: its
- * `OType::Thread` handle (the right to `sys_thread_switch` to it), its node and
- * its state.
- *
- * ENTRY POINTS (each a separate `OType::EntryPoint`, published by name)
- *   sched.quota_derive     SchedDeriveRequest     the parent's handle
- *   sched.quota_destroy    (parent, child)        the parent's handle
- *   sched.quota_query      (quota, SchedQueryRequest)
- *   sched.thread_register  (thread, quota)        put a thread on a node
- *   sched.yield            ()                     give up the rest of the slice
- *   sched.block            (timeout_us)           sleep until woken (or
- * timeout) sched.wake             (tid)                  wake a blocked thread
- * by tid sched.thread_kill      (thread)               Store on thread: end it
- *   sched.lock_wait        (word, seen)           wait for a lock (LOCKS)
- *   sched.lock_wake        (word)                 hand a lock to its next owner
- *   sched.run              (kernel-created dispatcher thread; not published)
- *   (interrupt)            the interrupt handler's thread; not published
- *   sched.irq_route        (source)               route a device; `init` only
- *   sched.irq_wait         (timeout_us)           one per route, for its driver
- *                                                 only (DEVICE INTERRUPTS)
- *
- * ORDERING
- *   `pick` chooses among the threads that can run: those on a node with
- *   budget left that are READY, or that wait for a lock whose owner can run
- *   in their place (LOCKS). The node whose period ends soonest goes first,
- *   then the node served longest ago, and within a node the thread chosen
- *   longest ago.
- *
- * BUDGETS
- *   A node gets its budget C back every period T. The running thread's node
- *   is charged at every tick and every switch, and `pick` passes over a node
- *   with nothing left, so a node can overrun by up to a tick (the kernel's
- *   fixed 10 ms). The overrun is carried into the next periods as a debt of
- *   at most a tick, so over time a node gets its share even when its budget
- *   is small next to the tick. Time a thread gets only because nothing else
- *   can run (the tick handler lets it run on, IDLE) is spare, and like idle
- *   time it is billed to nobody. Admission (`quota_derive`) keeps what a
- *   parent hands out within what it has not handed out already.
- *
- * DISPATCH
- *   The dispatcher thread runs `pick(); sys_thread_switch(t)` forever. Every
- *   thread exit unwinds to the kernel's host context, which re-dispatches
- *   the dispatcher: its `sys_thread_switch` returns, and it forgets every
- *   registered thread the kernel no longer knows (`sys_thread_tid` is 0).
- *   `yield`, `block` and `lock_wait` switch thread-to-thread directly
- *   (`reschedule`); the tick hands its choice back to the kernel
- *   (PREEMPTION). The dispatcher exits when no registered thread
- *   is on a node, which ends the system: a stopped thread (DESTROYING) is
- *   never picked, and only a thread that runs can put it on a node again.
- *
- * PREEMPTION
- *   Every tick wakes the interrupt handler's thread, which `init` created on
- *   `sched_interrupt_entry` (thread.hpp, THE INTERRUPT HANDLER): masked, on
- *   that thread's stack, with the interrupted thread parked. It charges the
- *   slice, picks, and waits again (`sys_trap_wait`) naming the thread to run
- *   next -- or null, and the parked thread carries on. A preempted thread
- *   stays parked until it is switched to
- *   again, by a later tick or by `sys_thread_switch` alike. The handler
- *   stands down while an entry point is mid-update (`s_busy`), and when the
- *   parked thread is not `s_running` (the kernel passes its tid): the
- *   dispatcher, or a thread in `switch_to` that has named the next thread
- *   but not yet switched to it. Those cases catch up at the next tick or on
- *   their own.
- *
- * BLOCKING
- *   `block` marks the caller BLOCKED and picks someone else; a BLOCKED thread
- *   is invisible to `pick` until `wake` makes it READY again, and then runs
- *   when `pick` next chooses it, like any other. `wake` is built to be called
- *   from the interrupt handler: it only flips one record, never picks or
- *   switches, and so needs no `s_busy` protection. The classic lost-wakeup
- *   race -- the event lands after the caller looked and before it blocked --
- *   is closed by `wake_pending`: a wake that finds its target not BLOCKED is
- *   remembered, and `block` consumes it and stays READY. `block` writes
- *   BLOCKED before it reads `wake_pending`, and `wake` tests BLOCKED before
- *   it sets `wake_pending`, so whichever instruction the interrupt lands on,
- *   one of the two sides sees the other.
- *
- *   A `block` with a timeout also records `wake_at_us`; `expire` (run at the
- *   top of every `pick`) makes a BLOCKED thread whose time has come READY by
- *   the same compare-and-swap `wake` uses, so the two cannot both win, and
- *   `next_event` makes an idle CPU stop idling when the earliest one is due.
- *   A thread that keeps the CPU without yielding still gets ticked, and the
- *   tick picks, so a timeout is late by at most a tick.
- *
- *   A thread that waits for a page is blocked the same way, by the interrupt
- *   handler: the kernel wakes it with PAGE_WAIT for a cause (trap.hpp), and
- *   the pager's tid, which it wakes. The pager wakes the thread with
- *   `wake` once the page is in; the timeout, PAGE_WAIT_MAX_US, only covers a
- *   thread the kernel could not note. Should nothing else be able to run,
- *   the thread runs on, faults again, and is blocked again.
- *
- * DEVICE INTERRUPTS
- *   The scheduler owns the PLIC (`init` grants its window to nobody else).
- *   `init` routes each device's source here (`irq_route`) and hands the
- *   `irq_wait` entry it gets back to that device's driver: one entry per
- *   route, so holding it is the right to that source and no other. The
- *   driver's thread sleeps in `irq_wait`. When the external interrupt wakes
- *   the handler, it claims every pending source at the PLIC, marks its
- *   route and wakes its waiter (`claim_and_wake`); nothing else. A claimed
- *   source cannot interrupt again until it is completed, so a
- *   level-triggered device does not storm while its driver gets round to
- *   it: the driver's next `irq_wait` completes it, once the driver has dealt
- *   with the device. A wake that lands before the driver sleeps is not lost:
- *   `irq_wait` looks at the route's `pending` after it has named itself the
- *   waiter, and `block` keeps a wake that comes early (BLOCKING). A source
- *   nobody routed is turned off at the PLIC when it first fires.
- *
- * KILLING
- *   `thread_kill` asks the kernel to end a thread (`sys_thread_kill`, see
- *   unwind.hpp): it ends when it is next back in its own code, inside no
- *   call; a call it is inside runs to its return. The thread only ends once
- *   it runs, so a killed thread never sleeps: `thread_kill` wakes it as
- *   `wake` does, and every later `block` returns SCHED_KILLED at once, so a
- *   callee that was waiting on its behalf returns instead. Its record is forgotten like any exited
- *   thread's (DISPATCH), or, if the kernel tore it down before it ever ran,
- *   on the next refused switch to it. A stopped thread (DESTROYING) is put on
- *   the killer's node first, which pays for it to run to its end. A thread
- *   that is stopped after it was killed, before it has ended, stays stopped
- *   like any other until it is moved or killed again.
- *
- * DESTROYING
- *   `quota_destroy(parent, child)` frees the child and every node under it,
- *   and their bandwidth goes back to `parent`. Their threads stop at once: a
- *   stopped thread keeps its record (with no node), its state and its
- *   registration, and is never picked for itself. `thread_register` puts it
- *   on another node, where it carries on. A node derived with a term
- *   (`guaranteed_until_us`) cannot be destroyed before the term ends, and a
- *   child's guarantee never outlasts its parent's.
- *
- * LOCKS
- *   A lock is a word in the memory of the compartment that uses it (abi.hpp);
- *   taking and releasing one nobody waits for never reaches the scheduler.
- *   `lock_wait` puts the caller to sleep (LOCK_WAIT), recorded as waiting for
- *   the owner. It is still offered to `pick`, and when it is chosen the owner
- *   runs in its place (`runs_for`), following owners that are waiting in
- *   turn: the waiter's node is charged (`paying`). That is how a stopped
- *   owner gets out of the way.
- *   `lock_wake` writes the next owner into the word and wakes it: waiters on
- *   a node before stopped ones, then the one waiting longest. A thread that
- *   ends holding a lock wakes its waiters,
- *   and the first to try again gets the lock with SCHED_OWNER_DEAD. A wait
- *   that would close a loop of owners is refused with SCHED_DEADLOCK. A
- *   killed thread waits for a lock like any other, and holds it until it
- *   releases it: a kill never cuts a call short (unwind.hpp).
- *
- * IDLE
- *   When nothing can run the CPU idles in the scheduler (`idle_until`): a
- *   spin holding `s_busy`, so the tick stands down and nobody is billed for
- *   idle time, ended by the earliest period reset or timeout, or by a wake.
- *   A thread whose node has spent its budget idles there too when it yields,
- *   blocks or waits, rather than running on borrowed time: spare bandwidth
- *   is not handed out, it is idled. The interrupt handler is the one
- *   exception -- it cannot spin masked -- so a thread that never yields
- *   keeps the CPU when nothing else can run.
+ * Scheduling runs in one loop per hart (`sched_run_entry`) calling
+ * `sys_thread_run(thread, deadline, &event)`. Blocking calls (`yield`, `block`,
+ * `lock_wait`, `futex_wait`) park the caller via `sys_thread_yield`, returning
+ * control to that loop.
  */
 
 #include <signetos/hw/platform.hpp>
@@ -193,24 +33,13 @@
 namespace signetos::user {
 namespace {
 
-// --- What `sched` asks `init` for (user/manifest.hpp) -----------------------
-// Every interrupt comes to the scheduler: `init` creates its interrupt
-// handler's thread and installs it, and `trap_wait` is how that thread waits.
-// The PLIC window is how it tells device interrupts apart (DEVICE
-// INTERRUPTS).
-// `thread_switch`, `thread_tid` and `thread_kill` are what dispatching and
-// killing are made of; `OType::QuotaSched` makes `quota_sched` handles; the
-// VM entries fund the per-node pages. `naming.publish` is asked for because
-// the scheduler publishes its own entry points as it mints them, rather than
-// handing them all back in the handshake. Its VM quota pays for the root
-// node's page.
 #define SCHED_MANIFEST(X)                              \
   M_QUOTA_VM(X, VM_QUOTA)                              \
   M_OTYPE(X, SEAL_AUTH, ::signetos::OType::QuotaSched) \
-  M_SYSCALL(X, SYS_THREAD_SWITCH, thread_switch)       \
+  M_SYSCALL(X, SYS_THREAD_RUN, thread_run)             \
+  M_SYSCALL(X, SYS_THREAD_YIELD, thread_yield)         \
   M_SYSCALL(X, SYS_THREAD_TID, thread_tid)             \
   M_SYSCALL(X, SYS_THREAD_KILL, thread_kill)           \
-  M_SYSCALL(X, SYS_TRAP_WAIT, trap_wait)               \
   M_SYSCALL(X, SYS_VM_ALLOC, vm_allocate)              \
   M_SYSCALL(X, SYS_VM_DEALLOC, vm_deallocate)          \
   M_SYSCALL(X, SYS_COMP_INVOKE, compartment_invoke)    \
@@ -221,13 +50,8 @@ namespace {
 SIGNETOS_MANIFEST(SCHED_MANIFEST, 256 * 1024)
 
 constexpr size_t MAX_THREADS = 128;
-
-// The most a node may owe into its next periods (BUDGETS): a tick, which is
-// as far as one pick can overrun.
-constexpr int64_t MAX_DEBT_US = static_cast<int64_t>(irq::TICK_US);
-
-// Minimum period for derived CPU quotas so tiny periods (e.g. 1 us) cannot
-// jump ahead of all system services under earliest-period-end scheduling.
+constexpr uint64_t SLICE_US = 10'000;
+constexpr int64_t MAX_DEBT_US = static_cast<int64_t>(SLICE_US);
 constexpr uint32_t MIN_PERIOD_US = 1'000;
 
 // `time` ticks per microsecond; populated from `SchedInterface::timebase_hz`
@@ -284,8 +108,8 @@ Capability s_self_comp = nullptr;
 Capability s_seal_auth = nullptr;
 Capability s_gate_alloc = nullptr;
 Capability s_gate_dealloc = nullptr;
-Capability s_gate_switch = nullptr;
-Capability s_gate_trap_wait = nullptr;
+Capability s_gate_run = nullptr;
+Capability s_gate_yield = nullptr;
 Capability s_gate_thread_tid = nullptr;
 Capability s_gate_thread_kill = nullptr;
 Capability s_gate_invoke = nullptr;
@@ -311,13 +135,6 @@ struct SchedSpinLock {
     }
   }
 
-  bool try_lock() {
-    uint64_t expected = 0;
-    return __atomic_compare_exchange_n(&owner, &expected, this_hart() + 1,
-                                       false, __ATOMIC_ACQUIRE,
-                                       __ATOMIC_RELAXED);
-  }
-
   void unlock() { __atomic_store_n(&owner, 0ULL, __ATOMIC_RELEASE); }
 
   bool held_by_this_hart() const {
@@ -327,19 +144,27 @@ struct SchedSpinLock {
 
 SchedSpinLock s_lock;
 
-ThreadRec* s_running = nullptr;  // the thread the scheduler last switched to
+ThreadRec* s_running = nullptr;
 uint64_t s_slice_start_us = 0;
+uint64_t s_wake_seq = 0;
 
-uint64_t s_wakeups = 0;
-
-inline void note_wakeup() {
-  __atomic_fetch_add(&s_wakeups, uint64_t{1}, __ATOMIC_SEQ_CST);
+inline void bump_wake_seq_locked() {
+  __atomic_store_n(&s_wake_seq, s_wake_seq + 1, __ATOMIC_SEQ_CST);
 }
 
 inline uint64_t now_us() {
   uint64_t t;
   __asm__ volatile("csrr %0, time" : "=r"(t));
   return t / s_ticks_per_us;
+}
+
+inline uint64_t us_to_deadline(uint64_t at_us) {
+  return at_us >= (~0ULL / s_ticks_per_us) ? ~0ULL : at_us * s_ticks_per_us;
+}
+
+inline void yield_to_sched() {
+  using FnYield = decltype(&sys_thread_yield);
+  syscall::call<FnYield>(s_gate_invoke, s_gate_yield);
 }
 
 inline void compiler_barrier() { __asm__ volatile("" ::: "memory"); }
@@ -696,18 +521,12 @@ uint64_t next_event(uint64_t now) {
   return at < now ? now : at;
 }
 
-// Forgets `t`, which has ended. Threads waiting for a lock it held try again;
-// the first gets the lock, with SCHED_OWNER_DEAD (LOCKS).
 void reap(ThreadRec* t) {
-  bool woke = false;
+  bump_wake_seq_locked();
   for (ThreadRec& w : s_threads) {
     if (w.state == T_LOCK_WAIT && w.lock_owner == t->tid) {
       w.state = T_READY;
-      woke = true;
     }
-  }
-  if (woke) {
-    note_wakeup();
   }
   if (s_running == t) {
     s_running = nullptr;
@@ -718,8 +537,6 @@ void reap(ThreadRec* t) {
   __atomic_store_n(&t->state, T_FREE, __ATOMIC_SEQ_CST);
 }
 
-// True if some registered thread is on a node, so something can still run
-// (DISPATCH).
 bool any_on_node() {
   for (const ThreadRec& t : s_threads) {
     if (t.state != T_FREE && t.node != nullptr) {
@@ -727,75 +544,6 @@ bool any_on_node() {
     }
   }
   return false;
-}
-
-// Forgets every registered thread the kernel no longer knows: the one that
-// has just exited, and any that was killed before it ever ran (DISPATCH).
-void reap_ended() {
-  for (ThreadRec& t : s_threads) {
-    if (t.state != T_FREE && thread_tid(t.thread) == 0) {
-      reap(&t);
-    }
-  }
-}
-
-// Hands the CPU to `t`. True once something switches back to the caller,
-// which then runs on with `s_busy` clear: whoever switched to it cleared it.
-// False if the kernel refused, which it does only for a thread that has
-// ended (nothing here switches to the running one): `t` is reaped, nothing
-// ran, and the caller still holds `s_busy`, `s_running` and its slice as
-// before. `s_running` names `t` before the switch, so a tick landing in
-// between finds that the interrupted thread is not `s_running` and stands
-// down (PREEMPTION in the header).
-bool switch_to(ThreadRec* t, uint64_t now) {
-  ThreadRec* const prev = s_running;
-  s_running = t;
-  s_slice_start_us = now;
-  busy_end();
-  using FnSwitch = decltype(&sys_thread_switch);
-  if (syscall::call<FnSwitch>(s_gate_invoke, s_gate_switch, t->thread) == 0) {
-    return true;
-  }
-  busy_begin();
-  s_running = prev;
-  reap(t);
-  return false;
-}
-
-// Spins until `at` or a wake, whichever is first, and returns the time
-// afterwards (IDLE in the header). Called holding `s_busy`, which keeps the
-// tick out; ticks and device interrupts are still taken, which is how a wake
-// gets in. The idle time is billed to nobody. `wfi` would do here instead of
-// a spin -- everything runs in M-mode -- but a spin keeps the time base
-// simple.
-uint64_t idle_until(uint64_t at, uint64_t seen) {
-  ThreadRec* const prev = s_running;
-  s_running = nullptr;  // don't charge idle time or preempt this spin
-  busy_end();
-  while (now_us() < at &&
-         __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST) == seen) {
-  }
-  busy_begin();
-  s_running = prev;
-  const uint64_t now = now_us();
-  s_slice_start_us = now;
-  return now;
-}
-
-void reschedule(ThreadRec* cur, uint64_t now) {
-  for (;;) {
-    const uint64_t seen = __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST);
-    ThreadRec* next = pick(now);
-    if (next == cur) {
-      busy_end();
-      return;
-    }
-    if (next == nullptr) {
-      now = idle_until(next_event(now), seen);
-    } else if (switch_to(next, now)) {
-      return;
-    }
-  }
 }
 
 // The lock word `word` points at, or nullptr: it must be an unsealed
@@ -1046,58 +794,46 @@ extern "C" int64_t sched_thread_register_entry(Capability thread,
   return static_cast<int64_t>(tid);
 }
 
-// Called in the yielding thread's own context (through the domain switcher).
 extern "C" int64_t sched_yield_entry() {
-  ThreadRec* cur = caller();
-  if (cur == nullptr) {
-    return 0;
+  if (caller() != nullptr) {
+    yield_to_sched();
   }
-  busy_begin();
-  const uint64_t now = now_us();
-  charge_running(now);
-  reschedule(cur, now);
   return 0;
 }
 
-// Called in the blocking thread's own context. Returns once the thread has
-// been woken, by a `wake` that was already pending or one that made it
-// READY again, or `timeout_us` ran out first, and `pick` has chosen it. See
-// BLOCKING in the header. `timeout_us == 0` blocks without a timeout.
 extern "C" int64_t sched_block_entry(uint64_t timeout_us) {
   ThreadRec* cur = caller();
   if (cur == nullptr) {
     return init::SCHED_INVALID_THREAD;
   }
   if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
-    return init::SCHED_KILLED;  // a killed thread never sleeps
+    return init::SCHED_KILLED;
   }
   busy_begin();
   const uint64_t now = now_us();
-  charge_running(now);
   cur->timed_out = false;
   cur->wake_at_us = 0;
   if (timeout_us != 0) {
     const uint64_t at = now + timeout_us;
     cur->wake_at_us = at < now ? ~0ULL : at;
   }
-  // BLOCKED must be visible before we look at `wake_pending`: a wake landing
-  // after this store makes us READY itself, and one that landed before it
-  // left the pending flag.
   __atomic_store_n(&cur->state, T_BLOCKED, __ATOMIC_SEQ_CST);
   if (__atomic_exchange_n(&cur->wake_pending, 0u, __ATOMIC_SEQ_CST) != 0) {
     __atomic_store_n(&cur->state, T_READY, __ATOMIC_SEQ_CST);
   }
-  reschedule(cur, now);
+  const bool sleep =
+      (__atomic_load_n(&cur->state, __ATOMIC_SEQ_CST) == T_BLOCKED);
+  busy_end();
+  if (sleep) {
+    yield_to_sched();
+  }
   cur->wake_at_us = 0;
   if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
-    return init::SCHED_KILLED;  // woken by `thread_kill`
+    return init::SCHED_KILLED;
   }
   return cur->timed_out ? init::SCHED_TIMED_OUT : init::SCHED_OK;
 }
 
-// Wakes the thread with `tid`. Safe to call from interrupt context, in the
-// middle of any other entry point: it touches one record and the wake
-// counter, and never picks or switches.
 extern "C" int64_t sched_wake_entry(uint64_t tid) {
   ThreadRec* t = find_registered(tid);
   if (t == nullptr) {
@@ -1106,23 +842,15 @@ extern "C" int64_t sched_wake_entry(uint64_t tid) {
   uint32_t expected = T_BLOCKED;
   if (!__atomic_compare_exchange_n(&t->state, &expected, T_READY, false,
                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-    // Not blocked (READY, or about to block): remember the wake so the next
-    // `block` returns instead of sleeping through it.
     __atomic_store_n(&t->wake_pending, 1u, __ATOMIC_SEQ_CST);
   }
-  note_wakeup();
   return init::SCHED_OK;
 }
 
-// Ends the thread behind `thread` (needs Store) through `sys_thread_kill`,
-// then wakes it so it runs to where the kernel ends it (KILLING above). A
-// stopped thread is put on the caller's node first, so unlike `wake` this is
-// for thread context only.
 extern "C" int64_t sched_thread_kill_entry(Capability thread) {
   if (!sealing::is_sealed_as(OType::Thread, thread)) {
     return init::SCHED_INVALID_THREAD;
   }
-  // The id first: a thread that never ran is torn down by the kill.
   const uint64_t tid = thread_tid(thread);
   using FnThreadKill = decltype(&sys_thread_kill);
   const uint64_t st =
@@ -1135,21 +863,20 @@ extern "C" int64_t sched_thread_kill_entry(Capability thread) {
   BusyScope busy;
   ThreadRec* t = tid != 0 ? find_registered(tid) : nullptr;
   if (t == nullptr) {
-    return init::SCHED_OK;  // not registered with us
+    return init::SCHED_OK;
+  }
+  if (thread_tid(thread) == 0) {
+    reap(t);
+    return init::SCHED_OK;
   }
   const ThreadRec* me = caller();
   if (t->node == nullptr && me != nullptr) {
     t->node = me->node;
   }
-  // `killed` is set before the wake. A full `wake` is needed, not just the
-  // BLOCKED -> READY flip: a kill can land between `block`'s test of
-  // `killed` and the thread going to sleep (it may be preempted there), and
-  // only `wake_pending` makes that sleep return at once.
   __atomic_store_n(&t->killed, true, __ATOMIC_SEQ_CST);
   if (t->state == T_FUTEX_WAIT) {
     t->lock_word = 0;
     t->state = T_READY;
-    note_wakeup();
   } else {
     sched_wake_entry(tid);
   }
@@ -1165,32 +892,39 @@ extern "C" int64_t sched_lock_wait_entry(Capability word_cap, uint64_t seen) {
   if (word == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
-  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
+  if ((seen & init::LOCK_WAITERS) == 0) {
+    return init::SCHED_OK;
+  }
   const uint64_t addr = capability_get_address(word_cap);
-  busy_begin();
-  int64_t status = init::SCHED_OK;
-  if ((seen & init::LOCK_WAITERS) != 0 &&
-      __atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) {
-    ThreadRec* owner = find_registered(seen & ~init::LOCK_WAITERS);
-    if (owner == nullptr) {
-      status = init::SCHED_OWNER_DEAD;
-    } else if (waits_on(owner, cur)) {
-      status = init::SCHED_DEADLOCK;
-    } else {
-      const uint64_t now = now_us();
-      charge_running(now);
-      cur->lock_word = addr;
-      cur->lock_owner = owner->tid;
-      cur->lock_since_us = now;
-      cur->state = T_LOCK_WAIT;
-      reschedule(cur, now);
-      cur->lock_word = 0;
-      cur->lock_owner = 0;
+  for (;;) {
+    const uint64_t seq = __atomic_load_n(&s_wake_seq, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != seen) {
       return init::SCHED_OK;
     }
+    busy_begin();
+    if (s_wake_seq != seq) {
+      busy_end();
+      continue;
+    }
+    ThreadRec* owner = find_registered(seen & ~init::LOCK_WAITERS);
+    if (owner == nullptr) {
+      busy_end();
+      return init::SCHED_OWNER_DEAD;
+    }
+    if (waits_on(owner, cur)) {
+      busy_end();
+      return init::SCHED_DEADLOCK;
+    }
+    cur->lock_word = addr;
+    cur->lock_owner = owner->tid;
+    cur->lock_since_us = now_us();
+    cur->state = T_LOCK_WAIT;
+    busy_end();
+    yield_to_sched();
+    cur->lock_word = 0;
+    cur->lock_owner = 0;
+    return init::SCHED_OK;
   }
-  busy_end();
-  return status;
 }
 
 extern "C" int64_t sched_lock_wake_entry(Capability word_cap) {
@@ -1201,8 +935,10 @@ extern "C" int64_t sched_lock_wake_entry(Capability word_cap) {
   if (word == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
-  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
+  const uint64_t barger =
+      __atomic_load_n(word, __ATOMIC_SEQ_CST) & ~init::LOCK_WAITERS;
   BusyScope busy;
+  bump_wake_seq_locked();
   const uint64_t addr = capability_get_address(word_cap);
   ThreadRec* next = nullptr;
   for (ThreadRec& w : s_threads) {
@@ -1214,13 +950,10 @@ extern "C" int64_t sched_lock_wake_entry(Capability word_cap) {
   if (next == nullptr) {
     return init::SCHED_OK;
   }
-  const uint64_t barger =
-      __atomic_load_n(word, __ATOMIC_SEQ_CST) & ~init::LOCK_WAITERS;
   repoint_waiters(addr, next, barger != 0 ? barger : next->tid);
   next->lock_word = 0;
   next->lock_owner = 0;
   next->state = T_READY;
-  note_wakeup();
   return init::SCHED_OK;
 }
 
@@ -1235,38 +968,47 @@ extern "C" int64_t sched_futex_wait_entry(Capability word_cap,
   if (word == nullptr) {
     return init::SCHED_BAD_REQUEST;
   }
-  (void)__atomic_load_n(word, __ATOMIC_RELAXED);  // pre-fault outside `s_lock`
   const uint64_t addr = capability_get_address(word_cap);
-  busy_begin();
-  if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+  for (;;) {
+    if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+      return init::SCHED_KILLED;
+    }
+    const uint64_t seq = __atomic_load_n(&s_wake_seq, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+      return init::SCHED_OK;
+    }
+    busy_begin();
+    if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+      busy_end();
+      return init::SCHED_KILLED;
+    }
+    if (s_wake_seq != seq) {
+      busy_end();
+      continue;
+    }
+    const uint64_t now = now_us();
+    cur->timed_out = false;
+    cur->wake_at_us = 0;
+    if (timeout_us != 0) {
+      const uint64_t at = now + timeout_us;
+      cur->wake_at_us = at < now ? ~0ULL : at;
+    }
+    cur->lock_word = addr;
+    cur->lock_since_us = now;
+    cur->state = T_FUTEX_WAIT;
     busy_end();
-    return init::SCHED_KILLED;
+    yield_to_sched();
+    cur->wake_at_us = 0;
+    cur->lock_word = 0;
+    if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
+      return init::SCHED_KILLED;
+    }
+    return cur->timed_out ? init::SCHED_TIMED_OUT : init::SCHED_OK;
   }
-  if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
-    busy_end();
-    return init::SCHED_OK;
-  }
-  const uint64_t now = now_us();
-  charge_running(now);
-  cur->timed_out = false;
-  cur->wake_at_us = 0;
-  if (timeout_us != 0) {
-    const uint64_t at = now + timeout_us;
-    cur->wake_at_us = at < now ? ~0ULL : at;
-  }
-  cur->lock_word = addr;
-  cur->lock_since_us = now;
-  cur->state = T_FUTEX_WAIT;
-  reschedule(cur, now);
-  cur->wake_at_us = 0;
-  cur->lock_word = 0;
-  if (__atomic_load_n(&cur->killed, __ATOMIC_SEQ_CST)) {
-    return init::SCHED_KILLED;
-  }
-  return cur->timed_out ? init::SCHED_TIMED_OUT : init::SCHED_OK;
 }
 
 static int64_t futex_wake_addr_locked(uint64_t addr, uint64_t max_count) {
+  bump_wake_seq_locked();
   int64_t woken = 0;
   while (static_cast<uint64_t>(woken) < max_count) {
     ThreadRec* next = nullptr;
@@ -1283,9 +1025,6 @@ static int64_t futex_wake_addr_locked(uint64_t addr, uint64_t max_count) {
     next->wake_at_us = 0;
     next->state = T_READY;
     woken += 1;
-  }
-  if (woken > 0) {
-    note_wakeup();
   }
   return woken;
 }
@@ -1452,104 +1191,81 @@ extern "C" Capability sched_irq_route_entry(uint64_t source) {
 
 constexpr uint64_t TRAP_FUTEX_TIMEOUT_US = 10'000;
 
-Capability on_interrupt(uint64_t cause, uint64_t tid, uint64_t wait_addr,
-                        uint64_t wake_addr) {
-  if (cause == irq::IRQ_M_EXT) {
-    claim_and_wake();
-    return nullptr;
-  }
-  // Never spin in interrupt context: the interrupted hart may hold `s_lock`.
-  if (!s_lock.try_lock()) {
-    return nullptr;
-  }
-  ThreadRec* cur = s_running;
-  if (cur == nullptr || cur->tid != tid) {
-    busy_end();
-    return nullptr;
-  }
-  const uint64_t now = now_us();
-  charge_running(now);
-  const bool trap_futex_wait = (cause == irq::TRAP_FUTEX && wait_addr != 0);
-  if (cause == irq::TRAP_FUTEX) {
-    if (wake_addr != 0) {
-      futex_wake_addr_locked(wake_addr, 1);
-    }
-    if (wait_addr == 0) {
-      if (wake_addr != 0) {
-        busy_end();
-        return nullptr;
+static uint64_t slice_deadline(ThreadRec* cur, uint64_t now) {
+  uint64_t until = next_event(now);
+  if (cur != nullptr) {
+    uint64_t cap = now + SLICE_US;
+    if (cur->paying != nullptr && cur->paying->remaining_us > 0) {
+      const uint64_t rem =
+          now + static_cast<uint64_t>(cur->paying->remaining_us);
+      if (rem < cap) {
+        cap = rem;
       }
-    } else {
-      cur->timed_out = false;
-      cur->wake_at_us = now + TRAP_FUTEX_TIMEOUT_US;
-      cur->lock_word = wait_addr;
-      cur->lock_since_us = now;
-      __atomic_store_n(&cur->state, T_FUTEX_WAIT, __ATOMIC_SEQ_CST);
+    }
+    if (cap < until) {
+      until = cap;
     }
   }
-  for (;;) {
-    ThreadRec* next = pick(now);
-    if (next != nullptr && next != cur && thread_tid(next->thread) == 0) {
-      reap(next);  // it has ended: pick again
-      continue;
-    }
-    if (next == nullptr || next == cur) {
-      if (next == nullptr) {
-        cur->paying = nullptr;
-        if (trap_futex_wait) {
-          uint32_t expected = T_FUTEX_WAIT;
-          __atomic_compare_exchange_n(&cur->state, &expected, T_READY, false,
-                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-          cur->lock_word = 0;
-          cur->wake_at_us = 0;
-        }
-      }
-      busy_end();
-      return nullptr;
-    }
-    s_running = next;
-    s_slice_start_us = now;
-    busy_end();
-    return next->thread;
-  }
+  return us_to_deadline(until);
 }
 
-extern "C" void sched_interrupt_entry(Capability arg) {
-  (void)arg;
-  irq::Event ev{};
-  Capability next = nullptr;
-  using FnWait = decltype(&sys_trap_wait);
-  while (syscall::call<FnWait>(s_gate_invoke, s_gate_trap_wait, next,
-                               reinterpret_cast<Capability>(&ev)) == 0) {
-    next = on_interrupt(ev.cause, ev.tid, ev.aux, ev.aux2);
-  }
-}
-
-// The dispatcher thread (`sched.run`), created and re-dispatched by the kernel.
 extern "C" uint64_t sched_run_entry(Capability arg) {
   (void)arg;
   print(s_gate_invoke, s_uart, "[sched]    Dispatcher running\n");
+  using FnRun = decltype(&sys_thread_run);
   for (;;) {
     busy_begin();
-    const uint64_t now = now_us();
-    // Here at the start, and each time a thread has exited: its last slice
-    // is billed, and every thread that has ended is forgotten.
-    charge_running(now);
-    s_running = nullptr;
-    reap_ended();
     if (!any_on_node()) {
+      busy_end();
       break;
     }
-    const uint64_t seen = __atomic_load_n(&s_wakeups, __ATOMIC_SEQ_CST);
-    ThreadRec* t = pick(now);
-    if (t == nullptr) {
-      idle_until(next_event(now), seen);
-      busy_end();
-    } else if (!switch_to(t, now)) {
-      busy_end();
+    const uint64_t now = now_us();
+    ThreadRec* cur = pick(now);
+    uint64_t deadline = slice_deadline(cur, now);
+    s_running = cur;
+    s_slice_start_us = now;
+    busy_end();
+
+    irq::Event ev{};
+    bool dead = false;
+    for (;;) {
+      const uint64_t st = syscall::call<FnRun>(
+          s_gate_invoke, s_gate_run, cur != nullptr ? cur->thread : nullptr,
+          deadline, reinterpret_cast<Capability>(&ev));
+      if (st != 0) {
+        dead = true;
+        break;
+      }
+      if (ev.cause == irq::IRQ_M_EXT) {
+        claim_and_wake();
+      }
+      if (cur == nullptr || ev.cause == irq::TRAP_EXIT ||
+          !s_lock.held_by_this_hart()) {
+        break;
+      }
+      deadline = us_to_deadline(now_us() + SLICE_US);
     }
+
+    busy_begin();
+    const uint64_t end = now_us();
+    charge_running(end);
+    s_running = nullptr;
+    if (cur != nullptr && (dead || ev.cause == irq::TRAP_EXIT)) {
+      reap(cur);
+    } else if (cur != nullptr && ev.cause == irq::TRAP_FUTEX) {
+      if (ev.aux2 != 0) {
+        futex_wake_addr_locked(ev.aux2, 1);
+      }
+      if (ev.aux != 0) {
+        cur->timed_out = false;
+        cur->wake_at_us = end + TRAP_FUTEX_TIMEOUT_US;
+        cur->lock_word = ev.aux;
+        cur->lock_since_us = end;
+        __atomic_store_n(&cur->state, T_FUTEX_WAIT, __ATOMIC_SEQ_CST);
+      }
+    }
+    busy_end();
   }
-  busy_end();
   print(s_gate_invoke, s_uart,
         "[sched]    No thread left on a node; dispatcher exiting\n");
   return 0;
@@ -1568,8 +1284,8 @@ extern "C" int64_t compartment_main(Capability arg) {
   Capability naming_publish = rw[SLOT_NAMING_PUBLISH];
   s_gate_alloc = rw[SLOT_SYS_VM_ALLOC];
   s_gate_dealloc = rw[SLOT_SYS_VM_DEALLOC];
-  s_gate_switch = rw[SLOT_SYS_THREAD_SWITCH];
-  s_gate_trap_wait = rw[SLOT_SYS_TRAP_WAIT];
+  s_gate_run = rw[SLOT_SYS_THREAD_RUN];
+  s_gate_yield = rw[SLOT_SYS_THREAD_YIELD];
   s_gate_thread_tid = rw[SLOT_SYS_THREAD_TID];
   s_gate_thread_kill = rw[SLOT_SYS_THREAD_KILL];
   s_gate_invoke = rw[SLOT_SYS_COMP_INVOKE];
@@ -1593,7 +1309,6 @@ extern "C" int64_t compartment_main(Capability arg) {
   }
   iface->root_quota = nullptr;
   iface->run = nullptr;
-  iface->interrupt = nullptr;
   iface->irq_route = nullptr;
 
   // 1. Root node: the whole machine, funded from our own VM quota.
@@ -1636,15 +1351,7 @@ extern "C" int64_t compartment_main(Capability arg) {
   iface->root_quota = seal_node(root);
   iface->run = entry(reinterpret_cast<const void*>(&sched_run_entry));
 
-  // 3. Interrupts: `init` creates the handler's thread on this entry and
-  //    installs it (irq.hpp).
-  iface->interrupt =
-      entry(reinterpret_cast<const void*>(&sched_interrupt_entry));
-
-  // 4. Device interrupts (DEVICE INTERRUPTS): this hart's M-mode PLIC
-  //    context, from the device tree, with every priority let through.
-  //    Sources stay off until `irq_route` turns them on. Without a usable
-  //    window nothing is routed, and the drivers poll.
+  // Device interrupts: this hart's M-mode PLIC context from the device tree.
   const Capability plic = rw[SLOT_PLIC_MMIO];
   const uint64_t hart = this_hart();
   const uint64_t ctx = iface->plic_ndev == 0         ? 2 * hart

@@ -570,17 +570,19 @@ into the scheduler whenever a thread exits.
 
 ## 9. Interrupts and Per-Compartment Faults
 
-Interrupts and synchronous faults take separate paths: every interrupt goes to
-one handler on its own thread, whereas synchronous faults go strictly to **the
-compartment that faulted**, never to a global handler (unless handled by the kernel like a page fault).
+Interrupts and synchronous faults take separate paths: every interrupt returns
+control to the hart's scheduler runner thread, whereas synchronous faults go
+strictly to **the compartment that faulted**, never to a global handler (unless
+handled by the kernel like a page fault).
 
-* **Interrupts:** boot installs one handler thread per hart, an ordinary
-  thread on the scheduler's interrupt entry that the hart holds. On a tick
-  or device interrupt the kernel parks the interrupted thread and resumes
-  the handler from its wait (`sys_trap_wait`), masked; it waits again naming
-  which thread to run next. The scheduler owns the PLIC: a
-  device interrupt just wakes the driver thread waiting for it
-  (`sched.irq_wait`). Nothing runs on the interrupted thread.
+* **Interrupts:** each hart runs its scheduler loop (`sched.run`), which runs a
+  target thread with `sys_thread_run(thread, deadline, &event)` (or idles in
+  `wfi` when `thread` is null). Timer and external interrupts are enabled only
+  while a target runs; on a deadline, device interrupt, yield, page wait, or
+  exit, the kernel parks the target in its own spill area, disarms timer and
+  external interrupts, and returns from `sys_thread_run` with the stop event.
+  The scheduler owns the PLIC: a device interrupt just wakes the driver thread
+  waiting for it (`sched.irq_wait`). Nothing runs on the interrupted thread.
 * **Fault identification:** each compartment may register a private code sentry
   as its fault handler in its kernel descriptor. On trap, the kernel identifies
   the faulting compartment from its own trusted frame beneath the trap—never
@@ -622,16 +624,15 @@ do. As granted by `init` today:
 | `compartment_invoke` | everyone | The switcher gate itself. |
 | `sentry` | `uart`, `blk`, `fs`, `naming`, `sealer`, `sched`, `heap`; no program | Create entry points to export. |
 | `vm_allocate`, `vm_deallocate` | `fs`, `sched`, `heap`, `shell` etc.| Allocate against a VM quota it holds. `heap` allocates each client's arena against the VM quota that client hands it. `uart`, `dma`, `blk`, `naming` and programs cannot allocate at all after load. |
-| `thread_switch`, `thread_tid` | `sched` | The only compartment that can run a thread. |
+| `thread_run`, `thread_yield`, `thread_tid` | `sched` | The only compartment that can run or yield threads (and receive their stop events). |
 | `thread_kill` | `sched` | End a thread it holds a handle to. |
-| `trap_wait` | `sched` | The interrupt handler's wait. Refused to anyone but the hart's installed handler while it handles an interrupt. |
 | `compartment_create`, `compartment_destroy`, `thread_create`, `quota_vm_derive`, `quota_vm_destroy` | `shell` only | Build and tear down compartments and threads, funded from its own quotas: the launcher role. A compartment it makes from an image loads itself (§3.2), so the shell holds only a handle that can destroy it. |
 | `vm_allocate`, `sentry`, `fault_install` (in slots 1 to 6) | each compartment made from an image, while its loader runs | Load the image (§3.2). The loader takes them out of the table as it starts, so the image never sees them. |
 | `page_next`, `page_done` | `blk` only | The pager: move pages between RAM and swap (contents and capability bitmaps are checked by the kernel, §8). Only in a build with paging. Still evolving WIP.|
 | `revoke_start`, `revoke_query` | `shell`, `heap` | Start a sweep, and see when it is complete. |
 | `revoke` | `heap` only | Mark part of a revocable arena it owns, so that the next sweep untags every capability based in it (§8): how a heap takes a freed block back before it reuses it. |
 | `revoke_step` | `sweeper` only | Check the pages a running sweep has not reached, a few at a time. |
-| `trap_install`, `page_setup`, `quota_*_create_root` | `init` only, scrubbed when it exits | Boot setup: installing the interrupt handler thread, enabling paging, and creating root physical quotas are fundamentally unreachable after boot. |
+| `page_setup`, `quota_*_create_root` | `init` only, scrubbed when it exits | Boot setup: enabling paging and creating root physical quotas are fundamentally unreachable after boot. |
 | `quota_thread_mem_derive`, `quota_thread_mem_destroy`, `cow` | `init` only (current WIP) | Implementation artifacts: `shell` currently allocates threads from a flat quota rather than deriving sub-trees, and lazy CoW is not yet wired up. |
 
 Beyond gates, three compartments hold raw hardware: `uart` its device window,

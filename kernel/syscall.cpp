@@ -19,7 +19,7 @@
  *
  * A system call is a kernel entry: an `EntryRecord` in `s_entries` with
  * `ENTRY_FLAG_TRUSTED` set, whose `pcc` is the body below (or, for
- * `sys_thread_switch`, the assembly in kernel/switch.S). A compartment holds
+ * `sys_thread_run`/`sys_thread_yield`, in kernel/switch.S). A compartment holds
  * it as an `OType::EntryPoint` handle and reaches it through the switcher
  * (`sys_compartment_invoke`, also switch.S), which runs the body on
  * `SYSCALL_STACK_BYTES` of the caller's own stack with interrupts masked and
@@ -52,11 +52,11 @@ alignas(16) sentry::EntryRecord s_entries[kSyscallCount];
 // not, and the switcher's first instruction is a CSR access).
 Capability s_invoke_gate = nullptr;
 
-// Stack each entry asks of its caller. `thread_switch`, `trap_wait`, and
+// Stack each entry asks of its caller. `thread_run`, `thread_yield`, and
 // `thread_exit` switch onto the per-hart trap stack themselves and never use
 // a slice of the caller's stack.
 constexpr uint64_t stack_for(Id id) {
-  return id == Id::thread_switch || id == Id::trap_wait ||
+  return id == Id::thread_run || id == Id::thread_yield ||
                  id == Id::thread_exit
              ? 0
              : SYSCALL_STACK_BYTES;
@@ -304,12 +304,6 @@ extern "C" uint64_t sys_thread_kill(capability_thread_t thread) {
 
 extern "C" uint64_t sys_thread_tid(capability_thread_t thread) {
   return ::signetos::thread::tid_of(thread);
-}
-
-// --- Traps and interrupts --------------------------------------------------
-
-extern "C" uint64_t sys_trap_install(capability_thread_t thread) {
-  return static_cast<uint64_t>(::signetos::irq::install(thread));
 }
 
 // --- Paging ------------------------------------------------------------------

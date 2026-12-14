@@ -35,7 +35,7 @@
 //    THREAD_STATE_COST)`). The handle
 //    returned by `sys_thread_create` is bounded to `sizeof(ThreadState)` and
 //    sealed with `OType::Thread`.
-//      - Permit_Load  -> operational authority (dispatch via sys_thread_switch)
+//      - Permit_Load  -> operational authority (run via sys_thread_run)
 //      - Permit_Store -> administrative authority (terminate via sys_thread_kill)
 //
 
@@ -82,7 +82,7 @@ using QuotaThreadMem = quota::QuotaNode;
 
 // A parked thread's saved registers live strictly in its dedicated `t->spill`
 // frame (never on `t->kernel_sp`), whether stopped by an interrupt,
-// `sys_thread_switch`, `sys_trap_wait`, or freshly created (`__thread_start`).
+// `sys_thread_run`, `sys_thread_yield`, or freshly created (`__thread_start`).
 
 // Occupies the front of the thread's state pages (`[0, sizeof(ThreadState))`),
 // followed by its dedicated interrupt/switch spill frame (`t->spill`) and its
@@ -146,57 +146,24 @@ Capability create(Capability thread_mem_quota, size_t stack_size,
                   Capability entry_sentry, Capability initial_arg,
                   Status* out_status = nullptr);
 
-// Dispatches execution to `thread_handle` (requires Permit_Load): parks the
-// caller in a `TrapFrame` on its own kernel stack (PARKED THREADS) and
-// resumes the target from the one it is parked in. This is the
-// `sys_thread_switch` kernel entry itself: a thread reaches it through the
-// switcher, the host (`init::launch`) calls it directly. Returns
-// `Status::Ok` when this context is next resumed, or the reason the switch
-// was refused. Refused while an interrupt is being handled on this hart:
-// the handler leaves through `sys_trap_wait`.
-Status dispatch(Capability thread_handle) __asm__("sys_thread_switch");
+// Host-only dispatch (`init::launch`, `smp_selftest`): parks host context in
+// `host_spill` and runs `thread_handle` until it exits.
+Status dispatch(Capability thread_handle) __asm__("__signetos_host_dispatch");
 
-// Terminates the currently running thread with `exit_status`, reclaiming its
-// stack and state page back to its `funding_quota` and returning control to the
-// caller of `dispatch()` -- or, if it is the interrupt handler, to the thread
-// it interrupted.
+// Terminates the currently running thread and returns `TRAP_EXIT` to its
+// runner (or resumes host context if there is none).
 void exit(int exit_status);
 
-// Ends a thread (requires Permit_Store on `thread_handle`). A thread that has
-// never run is torn down here, its stack and state page refunded to its
-// `funding_quota`. A thread that has run is only marked (FLAG_KILL_PENDING):
-// it keeps running until the kernel is about to resume its own code, and ends
-// there (unwind.hpp, KILLED THREADS). Keeping it runnable until then is the
-// scheduler's job (`sched.thread_kill`). InvalidCapability if it is not a
-// live thread or is already ending.
+// Ends `thread` (requires Permit_Store). Never run: torn down now. Has run:
+// marked `FLAG_KILL_PENDING` and ended when next resuming at root.
 Status kill(Capability thread_handle);
 
-// THE INTERRUPT HANDLER
-//
-// Each hart has one interrupt handler thread: an ordinary thread, created on
-// the scheduler's interrupt entry, that this hart holds (FLAG_RUNNING) from
-// `install_handler` on, so nothing else can switch to it. It waits in
-// `sys_trap_wait`. An interrupt parks the thread it interrupts in the
-// `TrapFrame` the trap vector pushed and resumes the handler from where it
-// waits, masked, with the interrupt written to its `irq::Event`. The
-// handler then calls `sys_trap_wait` again, naming the thread to run next.
-// The first interrupt only starts the handler, at its entry point, and is
-// not reported: it is the next tick, or a level that is still pending, or a
-// page fault that is taken again.
-//
-// The interrupted thread stays this hart's until the handler has chosen, so
-// it is released only once this hart is off its kernel stack.
+// Parks the running thread in `frame`, releases it, and returns `(cause, aux,
+// aux2)` from this hart's `sys_thread_run`. False if no runner is active.
+bool return_to_runner(trap::TrapFrame* frame, uint64_t cause, uint64_t aux = 0,
+                      uint64_t aux2 = 0);
 
-// Makes `thread_handle` (Permit_Load and Permit_Store, never run) this
-// hart's interrupt handler, for good. InvalidCapability if it is not such a
-// thread, Busy if this hart has one.
-Status install_handler(Capability thread_handle);
-
-// Parks the running thread in its spill frame `frame` and resumes this hart's
-// interrupt handler with `(cause, tid, aux)`. Returns false if no handler is
-// waiting or no thread is running; otherwise does not return.
-bool wake_handler(trap::TrapFrame* frame, uint64_t cause, uint64_t aux = 0,
-                  uint64_t aux2 = 0);
+bool has_runner();
 
 // True if the thread running on this hart has been killed.
 bool current_kill_pending();

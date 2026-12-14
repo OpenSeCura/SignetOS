@@ -341,7 +341,9 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
          mcause == EXC_STORE_PAGE_FAULT)) {
       uint64_t mstatus = 0;
       __asm__ volatile("csrr %0, mstatus" : "=r"(mstatus));
-      paging = vm::fault(mtval, (mstatus & MSTATUS_MPIE) != 0, &aux, &aux2);
+      paging = vm::fault(
+          mtval, (mstatus & MSTATUS_MPIE) != 0 && thread::has_runner(), &aux,
+          &aux2);
     }
     if (paging == vm::Fault::No) {
       return dispatch_fault(mcause, mtval, mtval2, frame);
@@ -352,12 +354,8 @@ extern "C" Capability __signetos_trap_dispatch(uint64_t mcause, uint64_t mtval,
     cause = TRAP_FUTEX;
   }
 
-  // Wake this hart's interrupt handler, the interrupted thread stays parked in `frame`.
-  if (async && mcause == IRQ_M_TIMER) {
-    irq::rearm_tick();
-  }
-  if (!thread::wake_handler(frame, cause, aux, aux2) && async) {
-    irq::silence(mcause);
+  if (!thread::return_to_runner(frame, cause, aux, aux2) && async) {
+    irq::disarm();
   }
   return nullptr;
 }

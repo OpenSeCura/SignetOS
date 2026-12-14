@@ -266,7 +266,7 @@ __signetos_resume_trap_frame:
 
     /*
      *    Resume the active spill frame (`cpu->spill`): used by in-kernel trap
-     *    returns, `thread::resume`, and refused `sys_thread_switch`/`sys_trap_wait`.
+     *    returns, `thread::resume`, and refused `sys_thread_run`/`sys_thread_yield`.
      */
     .globl __signetos_resume_spill
 __signetos_resume_spill:

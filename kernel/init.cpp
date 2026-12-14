@@ -265,14 +265,7 @@ Status launch(Capability system_quota, Capability thread_quota,
     *out_init_comp = init_comp;
   }
 
-  // 6. The host context is the dispatch driver. `init` may have left the
-  //    scheduler's `run` entry point in `RW_SLOT_SCHED_RUN`; if so, create its
-  //    thread and keep re-dispatching it. Every `sys_thread_exit` unwinds to
-  //    this loop (`thread::exit` always returns to the host), and
-  //    re-dispatching `sched_thread` resumes it inside the `sys_thread_switch`
-  //    that ran the thread which just exited, so the scheduler learns about
-  //    every exit without any extra syscall. The loop ends when the
-  //    scheduler thread itself exits.
+  // 6. Run the scheduler's `run` thread if `init` published one.
   Capability init_table = compartment::table_writable(init_comp);
   Capability sched_run = nullptr;
   if (capability_is_valid(init_table)) {
@@ -289,13 +282,7 @@ Status launch(Capability system_quota, Capability thread_quota,
   if (t_status != thread::Status::Ok || !capability_is_valid(sched_thread)) {
     return Status::ThreadCreateFailed;
   }
-  for (;;) {
-    t_status = thread::dispatch(sched_thread);
-    if (t_status != thread::Status::Ok) {
-      // `InvalidCapability` here means the scheduler thread has exited.
-      break;
-    }
-  }
+  thread::dispatch(sched_thread);
   return Status::Ok;
 }
 

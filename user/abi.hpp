@@ -338,10 +338,7 @@ struct alignas(16) SchedQueryRequest {
 // capability to one of these (owned by `init`).
 struct alignas(16) SchedInterface {
   Capability root_quota;    // out: handle of the root node
-  Capability run;           // out: OType::EntryPoint -> dispatcher (RW_SLOT_SCHED_RUN)
-  Capability interrupt;     // out: OType::EntryPoint -> the interrupt handler;
-                            //      `init` creates a thread on it and installs
-                            //      that (thread.hpp, THE INTERRUPT HANDLER)
+  Capability run;           // out: OType::EntryPoint -> sched.run (RW_SLOT_SCHED_RUN)
   Capability irq_route;     // out: OType::EntryPoint -> sched.irq_route
   uint64_t timebase_hz;     // in: `time` CSR frequency in Hz (from DTB; 0 = default)
   uint32_t plic_ndev;       // in: max PLIC source number (from DTB; 0 = default)

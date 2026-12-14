@@ -36,7 +36,7 @@
 //   3. Passes a read-only capability to a `BootManifest` struct as `init`'s
 //      `initial_arg` (`ca0`), containing the UART MMIO capability and read-only
 //      capabilities to the embedded core service images.
-//   4. Dispatches the initial `init` thread (`sys_thread_switch`), which
+//   4. Dispatches the initial `init` thread, which
 //      provisions quotas and capability tables for each core compartment.
 //
 // The capability-table layouts of the user-space services that `init`
@@ -278,12 +278,8 @@ constexpr size_t RW_SLOT_SEAL_NET_SOCKET =
 constexpr size_t INIT_SEED_COUNT =
     (RW_SLOT_SEAL_NET_SOCKET + 1) - compartment::RW_SLOT_SEED_BASE;
 
-// Written by `init` (not seeded): the scheduler's dispatcher entry point.
-// After the `init` thread exits, `launch()` reads this slot back; if it holds
-// an `OType::EntryPoint`, the kernel creates a thread on it from
-// `thread_quota` and re-dispatches that thread every time the running thread
-// exits. That thread is the user-level scheduler's run loop; the kernel never
-// picks threads itself.
+// Written by `init` (not seeded): the scheduler's run entry point.
+// After `init` exits, `launch()` runs one thread on it until it exits.
 constexpr size_t RW_SLOT_SCHED_RUN = RW_SLOT_SEAL_NET_SOCKET + 1;
 constexpr size_t SCHED_RUN_STACK_SIZE = 16 * 1024;
 

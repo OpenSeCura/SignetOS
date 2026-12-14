@@ -79,10 +79,8 @@ endif
 OPT ?= -O2
 
 # TRACE_SWITCH=1 makes the kernel print one line on the UART for every
-# successful `sys_thread_switch` (`debug::trace_switch`, called from
-# `__signetos_thread_dispatch` in `kernel/thread.cpp`).
-# Every switch the scheduler compartment makes -- dispatcher, yield and the
-# timer tick -- goes through it, so it sees them all. Off by default.
+# successful `sys_thread_run` or host dispatch (`debug::trace_switch`).
+# Off by default.
 TRACE_SWITCH ?= 0
 ifeq ($(TRACE_SWITCH),1)
 TRACE_DEFS = -DSIGNETOS_TRACE_SWITCH

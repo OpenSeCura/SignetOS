@@ -117,7 +117,7 @@
  * thread last put there, and:
  *
  *   - a `TrapFrame` holds all of f0..f31 and `fcsr`: the trap vector and
- *     `sys_thread_switch` save them at push, the trap return path loads them
+ *     `sys_thread_run`/`sys_thread_yield` save them at push, the trap return path loads them
  *     back, and a new thread starts with them zero. So a thread that is
  *     preempted gets its own values back, whoever ran meanwhile;
  *   - a call through the switcher treats them as it treats the integer
@@ -146,17 +146,15 @@
  * (`sys_compartment_invoke`, the switcher's return path `.Lcomp_restore`,
  * the trap vector) masks as its first instruction; `MIE` is set again only
  * on the way back out to user code, and only to the value the interrupted or
- * calling user context had: `1` for ordinary thread code, `0` in the
- * interrupt handler thread (masked from its first instruction, thread.hpp),
- * never for the boot/host context. The switcher saves that value in its
- * `ReturnFrame` and restores it when the call returns, whether the callee
- * was a compartment or the kernel and whether or not the thread was switched
- * out in between. A compartment callee runs with the caller's `MIE`; a
- * kernel entry runs masked. A brand-new thread is unmasked by
- * `__thread_start`, unless it is an interrupt handler. A parked thread
- * resumes with the `MIE` its `TrapFrame` records: the interrupted code's, or
- * 0 for one parked by `sys_thread_switch` or `sys_trap_wait`, whose own way
- * out restores its caller's.
+ * calling user context had: `1` for thread code, never for the boot/host
+ * context. The switcher saves that value in its `ReturnFrame` and restores it
+ * when the call returns, whether the callee was a compartment or the kernel
+ * and whether or not the thread was switched out in between. A compartment
+ * callee runs with the caller's `MIE`; a kernel entry runs masked. A brand-new
+ * thread is unmasked by `__thread_start`. A parked thread resumes with the
+ * `MIE` its `TrapFrame` records: the interrupted code's, or 0 for one parked
+ * by `sys_thread_run` or `sys_thread_yield`, whose own way out restores its
+ * caller's.
  *
  * A fault handler runs with the `MIE` of the code that raised the fault, the
  * way a callee runs with its caller's: over ordinary thread code it runs

@@ -19,14 +19,9 @@
 //
 // trap.hpp - SignetOS trap dispatch: delivering interrupts and faults
 //
-// Every interrupt that leaves the kernel -- the tick and the external
-// interrupt -- wakes this hart's interrupt handler thread, the scheduler's
-// (thread.hpp, THE INTERRUPT HANDLER): the interrupted thread stays parked
-// in the `TrapFrame` the trap vector pushed, and the handler thread is
-// resumed from where it waits. No handler is entered from the trap vector
-// for it. Synchronous exceptions are handled by the compartment that raised
-// them, through the fault handler it installed in its own descriptor
-// (fault.hpp, PER-COMPARTMENT FAULTS below).
+// Interrupts and page-wait faults return control to the hart's runner thread
+// (thread.hpp). Synchronous exceptions go to the faulting compartment's own
+// fault handler (fault.hpp).
 //
 // Everything runs in M-mode and nothing is delegated, so every trap is taken
 // in M-mode, by the kernel. For a fault in compartment code:
@@ -100,9 +95,10 @@ constexpr uint64_t IRQ_M_SOFT  = INTERRUPT_BIT | 3;
 constexpr uint64_t IRQ_M_TIMER = INTERRUPT_BIT | 7;
 constexpr uint64_t IRQ_M_EXT   = INTERRUPT_BIT | 11;
 
-// Synthetic cause: park interrupted thread on futex `aux` (if non-zero) and
-// wake one waiter on futex `aux2` (if non-zero).
+// Synthetic stop causes returned from `sys_thread_run`.
 constexpr uint64_t TRAP_FUTEX = INTERRUPT_BIT | 0x100;
+constexpr uint64_t TRAP_EXIT  = INTERRUPT_BIT | 0x101;
+constexpr uint64_t TRAP_YIELD = INTERRUPT_BIT | 0x102;
 
 using Status = signetos::Status;
 using signetos::status_name;
@@ -117,9 +113,8 @@ using signetos::status_name;
 // delivered.
 constexpr uint64_t TRAP_FLAG_FAULT = 1u << 4;
 
-// Saved context pushed onto the active kernel stack by `_early_trap_entry`
-// before dispatching a trap, or by `sys_thread_switch` (thread.hpp, PARKED
-// THREADS).
+// Saved context in `t->spill` (interrupt, `sys_thread_run`, `sys_thread_yield`)
+// or on `t->ksp` (synchronous fault).
 struct alignas(16) TrapFrame {
   Capability ra;                //   0
   Capability sp;                //  16

@@ -300,45 +300,24 @@ uint64_t sys_thread_kill(
     capability_thread_t thread
 );
 
-// Runs `thread` (requires Permit_Load) and parks the caller until something
-// switches back to it. Returns 0 (`Status::Ok`) when the caller is resumed, or
-// the `Status` of a refused switch (not a live, halted thread handle).
-uint64_t sys_thread_switch(
-    capability_thread_t thread
+// Runs `thread` (requires Permit_Load) with the timer armed for `deadline`
+// (or idles in `wfi` when `thread` is null) until an interrupt, deadline,
+// yield, page wait, or exit stops it. Writes the stop reason to `event`
+// (`irq::Event` on the caller's stack) and returns 0 (`Status::Ok`), or a
+// `Status` immediately if refused.
+uint64_t sys_thread_run(
+    capability_thread_t thread,
+    uint64_t            deadline,
+    capability_data_t   event
 );
 
-// The kernel's id of the thread behind `thread` -- any live `OType::Thread`
-// handle, operational or administrative -- or 0 if `thread` is not one. Ids
-// start at 1 and are never reused, so one is a safe name for a thread in a
-// user-level table; the scheduler keys its records by it (there is no second
-// "scheduler tid").
+// Parks the running thread and returns `TRAP_YIELD` to its runner's
+// `sys_thread_run`. Returns `Status::Ok` when the thread is next run.
+uint64_t sys_thread_yield(void);
+
+// The kernel's id of the thread behind `thread`, or 0 if not a live thread.
 uint64_t sys_thread_tid(
     capability_thread_t thread
-);
-
-// --- Traps and interrupts --------------------------------------------------
-
-// Installs this hart's interrupt handler: `thread`, which has never run,
-// created on the scheduler's interrupt entry, is held by this hart from now
-// on and woken by every interrupt (irq.hpp, THE INTERRUPT HANDLER;
-// thread.hpp, THE INTERRUPT HANDLER). Once per hart. `init` calls it at
-// boot and hands the gate to nobody. Returns a `Status`: Ok,
-// InvalidCapability (not a thread that can be the handler), or Busy (this
-// hart has one).
-uint64_t sys_trap_install(
-    capability_thread_t thread
-);
-
-// The interrupt handler's wait (thread.hpp, THE INTERRUPT HANDLER): runs
-// `next` (requires Permit_Load), or, if it cannot run, the thread the
-// handler was woken for; parks the handler until the next interrupt, which
-// is written to `event` (an `irq::Event` on the handler's own stack) before
-// this returns 0 (`Status::Ok`). InvalidCapability, at once, if the caller
-// is not this hart's handler handling an interrupt, or `event` is not such
-// a place.
-uint64_t sys_trap_wait(
-    capability_thread_t next,
-    capability_data_t   event
 );
 
 // --- Paging (vm.hpp, PAGING) -------------------------------------------------
@@ -413,10 +392,9 @@ namespace signetos::syscall {
   X(thread_create)                \
   X(thread_exit)                  \
   X(thread_kill)                  \
-  X(thread_switch)                \
+  X(thread_run)                   \
+  X(thread_yield)                 \
   X(thread_tid)                   \
-  X(trap_install)                 \
-  X(trap_wait)                    \
   SIGNETOS_PAGING_SYSCALLS(X)
 
 enum class Id : uint32_t {
@@ -431,9 +409,8 @@ constexpr size_t kSyscallCount = static_cast<size_t>(Id::Count);
 // Stack a kernel entry runs on: a slice of this many bytes below the
 // caller's, scrubbed by the switcher on the way out. If the thread's stack has
 // less left, the call is refused with `Status::StackTooSmall`.
-// `sys_thread_switch` and `sys_trap_wait` are the exceptions: they need no
-// caller stack at all (their frame and their C++ live on the kernel stack),
-// so their records say 0.
+// `sys_thread_run`, `sys_thread_yield`, and `sys_thread_exit` need no caller
+// stack (they pivot onto the per-hart trap stack), so their records say 0.
 //
 // Measured (pattern-fill the slice in `__signetos_switcher_prepare`, scan it in
 // `__signetos_switcher_return`; the default build booted, then `run hello`,

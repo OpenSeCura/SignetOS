@@ -617,28 +617,14 @@ extern "C" int64_t compartment_main(Capability arg) {
   Capability gate_thread_create =
       rw[init::syscall_slot(syscall::Id::thread_create)];
   Capability gate_thread_exit = rw[init::syscall_slot(syscall::Id::thread_exit)];
-  // Installs the interrupt handler's thread (irq.hpp, THE INTERRUPT HANDLER).
-  // Only `init` holds this gate: clear it from the table immediately along
-  // with boot-only / unused gates so no service can request them.
-  const Capability gate_trap_install =
-      rw[init::syscall_slot(syscall::Id::trap_install)];
-  rw[init::syscall_slot(syscall::Id::trap_install)] = nullptr;
   rw[init::syscall_slot(syscall::Id::quota_vm_create_root)] = nullptr;
   rw[init::syscall_slot(syscall::Id::quota_thread_mem_create_root)] = nullptr;
   rw[init::syscall_slot(syscall::Id::cow)] = nullptr;
 #if defined(SIGNETOS_PAGING)
-  // Turns paging on, once the shell is up. Out of the table at once, so that
-  // no image can ask for it.
   const Capability gate_page_setup =
       rw[init::syscall_slot(syscall::Id::page_setup)];
   rw[init::syscall_slot(syscall::Id::page_setup)] = nullptr;
 #endif
-  auto install_irq = [&](Capability thread) -> bool {
-    using Fn = decltype(&sys_trap_install);
-    return sealing::is_sealed_as(OType::Thread, thread) &&
-           syscall::call<Fn>(L.invoke, gate_trap_install, thread) ==
-               static_cast<uint64_t>(Status::Ok);
-  };
 
   assert(sealing::is_sealed(L.gate_vm_alloc));
 
@@ -906,18 +892,13 @@ extern "C" int64_t compartment_main(Capability arg) {
   // Its manifest is the only one that asks for the PLIC: it owns device
   // interrupts as well as the CPU.
   const Started sched = L.start_file("sched.bin");
-  // Nobody after `sched` gets its sealing authority, PLIC window, or exclusive
-  // thread-dispatch / interrupt-wait gates.
   rw[init::RW_SLOT_SEAL_SCHED] = nullptr;
   L.plic_mmio = nullptr;
-  rw[init::syscall_slot(syscall::Id::thread_switch)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::thread_run)] = nullptr;
+  rw[init::syscall_slot(syscall::Id::thread_yield)] = nullptr;
   rw[init::syscall_slot(syscall::Id::thread_tid)] = nullptr;
-  rw[init::syscall_slot(syscall::Id::trap_wait)] = nullptr;
-  // `sched` hands back the root `quota_sched` handle, its dispatcher entry
-  // point, its interrupt entry and `irq_route`; it publishes its operations
-  // ("sched.*") itself.
   init::SchedInterface sched_if;
-  zero_bytes(&sched_if, sizeof(sched_if));  // too big for `{}` (zero_bytes)
+  zero_bytes(&sched_if, sizeof(sched_if));
   sched_if.timebase_hz = board.timebase_hz;
   sched_if.plic_ndev = board.plic_ndev;
   for (size_t h = 0; h < platform::MAX_HARTS; ++h) {
@@ -927,20 +908,6 @@ extern "C" int64_t compartment_main(Capability arg) {
     comp_invoke(sched.sentry, bounded(&sched_if));
   }
   L.root_sched = sched_if.root_quota;
-  // Every interrupt goes to the scheduler, and to nobody else: it wakes a
-  // thread of its own on its interrupt entry, which this hart holds from the
-  // install on, so nothing ever switches to it (thread.hpp, THE INTERRUPT
-  // HANDLER).
-  const Capability irq_quota = L.tmem_quota(64 * 1024);
-  const Capability irq_thread =
-      capability_is_valid(irq_quota) &&
-              sealing::is_sealed_as(OType::EntryPoint, sched_if.interrupt)
-          ? thread_create(irq_quota, 16 * 1024, sched_if.interrupt, nullptr)
-          : nullptr;
-  if (!install_irq(irq_thread)) {
-    say("[init]     WARNING: the scheduler's interrupt handler is not "
-        "installed; threads will not be preempted\n");
-  }
   Capability sched_run = sched_if.run;
   L.sched_derive = lookup("sched.quota_derive");
   const Capability sched_thread_register = lookup("sched.thread_register");

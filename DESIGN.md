@@ -57,7 +57,7 @@ scaffolding, placeholders or deliberate shortcuts. Read it as the current direct
 
 | Path | Contents |
 | --- | --- |
-| `kernel/` | The microkernel proper: boot, syscalls, the domain switcher (`switcher.cpp` + `switch.S`), entry records (`sentry.cpp`), compartments, quotas, threads, VM and frame allocator, revocation, trap dispatch and fault delivery (`trap.cpp`), the interrupt handler and each hart's interrupt state (`irq.cpp`), unwinding. It does not print: it reports through `debug/report.hpp`. |
+| `kernel/` | The microkernel proper: boot, syscalls, the domain switcher (`switcher.cpp` + `switch.S`), entry records (`sentry.cpp`), compartments, quotas, threads, VM and frame allocator, revocation, trap dispatch and fault delivery (`trap.cpp`), each hart's interrupt state and idle wait (`irq.cpp`), unwinding. It does not print: it reports through `debug/report.hpp`. |
 | `kernel/hw/` | Drivers for the board: the console (`uart.cpp`), timer and cross-hart poke (`clint.cpp`), DTB discovery (`platform.cpp`) |
 | `kernel/debug/` | Diagnostics and checks: everything the kernel prints (`report.cpp`), the outbound capability check (`inspect.cpp`), boot self-tests (`quota_selftest.cpp`) |
 | `kernel/lib/` | Freestanding C library routines (`kstring.cpp`) |
@@ -109,10 +109,10 @@ in RAM). Test builds, described in the `Makefile`: `QUOTA_SELFTEST=1`,
                                              │   sched, heap, shell)
                                              │  publishes sched.run, exits
                                              ▼
-                      kernel host loop re-dispatches sched.run
+                               kernel dispatches sched.run
                                              │
-                               sched picks threads ──► shell (console)
-                                                        └─ run /bin/hello, /bin/logo
+                               sched runs threads via sys_thread_run ──► shell (console)
+                                                                          └─ run /bin/hello, /bin/logo
 ```
 
 The present build makes these simplifications, each expanded below:
@@ -120,8 +120,7 @@ The present build makes these simplifications, each expanded below:
 * **One hart does all the work.** Secondary harts are brought up and then
   park (§4.4).
 * **The scheduler is simple:** per-node budgets, the node whose period ends
-  soonest runs first, lazy replenishment, and budgets enforced at the
-  kernel's 10 ms tick (§2.6).
+  soonest runs first, lazy replenishment, and slices capped at 10 ms (§2.6).
 * **A revocation sweep runs when a compartment starts one, and in the
   background.** Nothing stops the machine to scan memory: a page is checked
   before the first capability is loaded from it, or by the sweeper thread.
@@ -333,7 +332,7 @@ the quotas its creator passes when it makes and registers it.
 | Billing | State and stack are debited from the `QuotaThreadMem`, and refunded when the sweep after teardown reclaims them. |
 | Identity | A kernel tid, never reused, exposed by `sys_thread_tid`. The scheduler keys its tables by it. A thread can read its own tid from `utidc` (CSR 0x480) without a call: the kernel writes the hart number and the running thread's tid there on every switch, and only the kernel can write it (`runtime.hpp`, `self_tid`). |
 | Hierarchical CPU bandwidth | A parent derives a child `quota_sched`, creates the thread and registers it under that quota (§2.6, §3.3). When the parent destroys the child quota, its bandwidth returns to the parent node and the threads on it stop until they are registered elsewhere (§2.4, §2.6). |
-| Exit | `sys_thread_exit` quarantines its memory (refunded at the next sweep) and **always returns to the host context**. The host loop then re-dispatches the scheduler (§2.6). |
+| Exit | `sys_thread_exit` quarantines its memory (refunded at the next sweep) and returns `TRAP_EXIT` to the hart's runner (`sys_thread_run`), or returns to host context if there is none (§2.6). |
 | Kill | `sys_thread_kill`. A thread that never ran is torn down at once. Otherwise it is marked, and the kernel acts on the mark each time it resumes compartment code on it (return from a call, end of a trap) (`unwind.hpp`, KILLED THREADS). See the table below. `sched.thread_kill` wakes the thread and keeps it from sleeping again, so a kill takes effect within a tick of its CPU time. A stopped thread (§2.6) is put on the killer's node first, so the killer pays for it to run to its end. |
 
 A kill means **return this thread to its owner**. Code about to resume on a
@@ -541,38 +540,34 @@ Everything the switcher does *with* an entry is described in §3.4.
 
 Scheduling lives entirely in user space (`external/services/sched.cpp`). The
 kernel keeps **no** scheduling state and never picks a thread. It provides
-`sys_thread_switch`, a timer tick delivered to the scheduler, and a host loop
-that re-dispatches the scheduler's thread whenever a thread exits; the
-scheduler also uses `sys_thread_tid` and `sys_thread_kill`, and reads which
-thread is running from `utidc`.
+`sys_thread_run(thread, deadline, &event)` and `sys_thread_yield()`, plus
+`sys_thread_tid` and `sys_thread_kill`; the scheduler reads which thread is
+running from `utidc`.
 
 1. **Sealing authority.** The scheduler seals and opens `quota_sched`
    handles.
-2. **Hardware preemption.** The scheduler hands its interrupt entry back to
-   `init` in its handshake; `init` creates a thread on it and installs that
-   as the interrupt handler (`sys_trap_install`, §3.6). The kernel owns the
-   tick period (10 ms) and re-arms the timer.
+2. **Hardware preemption.** The scheduler owns the slice length (10 ms max)
+   and passes a timer `deadline` to `sys_thread_run` (§3.6): the earliest of
+   the 10 ms cap, the running node's remaining budget, and the next timer
+   wakeup or period refill.
 3. **Thread tables and bandwidth tracking in user memory**, debited with no
    syscalls.
 4. **Ordering.** There is no priority. The node whose period ends soonest
    goes first, then the node served longest ago, and within a node the
    thread chosen longest ago.
 5. **Exhaustion and replenishment.** A node gets its budget back every
-   period. It is charged at every tick and every switch, and a node with no
-   budget left is not picked, so it can overrun by up to a tick. The overrun
-   is carried into the next periods as a debt of at most a tick, so over time
-   a node gets its share even when its budget is small next to the tick.
-   A thread whose node is out of budget waits for the next period when it
-   yields, blocks or waits for a lock: when nothing else can run, the CPU
-   idles rather than hand out time nobody was promised. A thread that never
-   yields keeps the CPU while nothing else can run (the tick handler cannot
-   idle); that spare time, like idle time, is billed to nobody.
-6. **Dispatch** via `sys_thread_switch`, and on a tick by the interrupt
-   handler returning the thread to run next (§3.6). A preempted thread
-   stays parked where the tick stopped it until it is picked again. The
-   tick handler stands down while an entry point is updating scheduler
-   state on the interrupted thread, and when the interrupted thread is not
-   the one the scheduler last switched to.
+   period. It is charged each time `sys_thread_run` returns, and a node with
+   no budget left is not picked. Overruns (up to one slice) are carried into
+   the next periods as debt. When nothing has budget or runnable work,
+   `sched` calls `sys_thread_run(nullptr, deadline, &event)` to idle the hart
+   in `wfi` until the next period refill, timeout, or device interrupt.
+6. **Dispatch.** One loop per hart (`sched.run`) picks a thread and calls
+   `sys_thread_run(t, deadline, &event)`. When `t` stops — deadline, device
+   interrupt, `sys_thread_yield` (from `yield`, `block`, `lock_wait`, or
+   `futex_wait`), page wait (`TRAP_FUTEX`), or exit (`TRAP_EXIT`) —
+   `sys_thread_run` returns with the stop event. If a thread is stopped while
+   holding `sched`'s spinlock (`s_lock`), the loop re-runs it until it drops
+   the lock.
 7. **Allowance reclaim.** Destroying a sub-quota returns its bandwidth, and
    that of everything derived under it, to the parent at once. Its threads
    **stop**: they keep their state and their registration but are never picked
@@ -588,10 +583,10 @@ thread is running from `utidc`.
    thread reads from `utidc` (the kernel keeps it up to date on every switch).
    Taking and releasing a lock nobody waits for is one compare-and-swap each
    (`runtime.hpp`, `lock` and `unlock`). Contention calls `sched.lock_wait`,
-   and releasing with waiters calls `sched.lock_wake`, which hands the lock
-   straight to the next waiter. If the owner ended holding the lock, the next
-   waiter gets it with `SCHED_OWNER_DEAD`. A wait that would close a loop is
-   refused with `SCHED_DEADLOCK`.
+   and releasing with waiters calls `sched.lock_wake`, which wakes the next
+   waiter. If the owner ended holding the lock, the next waiter gets it with
+   `SCHED_OWNER_DEAD`. A wait that would close a loop is refused with
+   `SCHED_DEADLOCK`.
 
 **What this asks of compartments:** a thread can be stopped in the middle of a
 call into any compartment. A compartment that shares state between callers has
@@ -600,14 +595,12 @@ other way can get stuck when a caller's node is destroyed.
 
 **Admission** is checked at derive time: what a node hands out to its
 children, each share normalised to its own period, never exceeds its own
-budget. When nothing can run the scheduler spins instead of waiting for an
-interrupt.
+budget.
 
 **Not built yet:**
 
 * run queues: tables are static and every pick is a linear scan;
 * a replenishment queue: replenishment is computed lazily at pick time;
-* budget enforcement finer than the kernel's tick (item 5);
 * a node that sleeps into its period and then wants its whole budget before
   the period ends can take time another node was counting on;
 * `wake(tid)` is unprotected: **anyone may wake any tid**;
@@ -616,13 +609,13 @@ interrupt.
   away by it.
 
 **Run loop:** `init` hands the scheduler's `run` entry point back to the
-kernel. After `init` exits, the kernel creates a thread on that entry and
-**re-dispatches it every time the running thread exits**. That is how the
-scheduler learns about exits: it is resumed, asks the kernel which of its
-threads have ended (`sys_thread_tid` returns 0), and forgets them. When no
-registered thread is on a node any more, the run loop returns and the kernel
-powers the machine off. Stopped threads (on no node) do not keep it running:
-they are never picked, and only a thread that runs could move them to a node.
+kernel. After `init` exits, the kernel creates one thread on that entry and
+dispatches it. Whenever a thread exits, `sys_thread_run` returns `TRAP_EXIT`
+and `sched` reaps it. When no registered thread is on a node any more,
+`sched.run` returns, its thread exits back to the kernel host context, and
+the kernel powers the machine off. Stopped threads (on no node) do not keep
+it running: they are never picked, and only a thread that runs could move
+them to a node.
 
 ### 2.7 Compartment-minted sealing types
 
@@ -840,7 +833,7 @@ filesystem; which is which is a build detail.
 | 3b | `blk` | What `dma` returned. Handshake returns `read`/`write` and the pager's entries. |
 | 4 | `fs` | Memory syscalls, `OType::QuotaDisk`, `uart`, `blk.read`/`blk.write`, and memory for its tables sized to the disk. It mounts the disk and creates the root `quota_disk`. |
 | 5 | `naming` | Once it is up, init publishes `uart` and the `fs.*` entries. |
-| 6 | `sched` | `OType::QuotaSched`, the PLIC window and the `trap_wait` gate. Init creates the interrupt handler's thread on the scheduler's interrupt entry and installs it (§3.6). |
+| 6 | `sched` | `OType::QuotaSched`, the PLIC window, and the `thread_run`, `thread_yield`, and `thread_tid` gates (scrubbed from `init`'s table immediately afterward). |
 | 7 | — | Device interrupts: init routes the UART's and `blk`'s PLIC sources through the scheduler (`irq_route`, init-only) and hands each driver its `irq_wait`; `blk` also gets the scheduler's entries, so it sleeps instead of polling. |
 | 7b | `heap` | Started only once the scheduler and the sweeper (§4.2) run, because it takes freed memory back by revocation. `OType::QuotaHeap` and `OType::HeapAllocation`, the memory and revocation syscalls, and the scheduler's lock and `block` entries. It publishes `heap.*` itself and hands nothing back (§5.7.1). |
 | 8 | `shell` | Per its manifest: its VM quota, a thread-memory quota, a permanent `quota_sched` node (65 ms per 100 ms, or 90 in a build without paging), `/home` as an ADMIN `quota_disk` (adopting what is already there), and `/bin` as a read-only OP view. Init then creates **the only thread it ever creates**: the shell's, paid from the shell's thread-memory quota and registered under the shell's node. |
@@ -898,8 +891,8 @@ Once loaded, a compartment is passive; a thread has to enter it.
 2. `sys_thread_create` on the program's entry, from the shell's thread-memory
    quota, which returns a suspended thread.
 3. Register the thread with the scheduler under the new quota.
-4. The scheduler dispatches the thread with `sys_thread_switch` when its
-   node has budget and its turn comes.
+4. The scheduler runs the thread with `sys_thread_run` when its node has
+   budget and its turn comes.
 
 The node is revocable. If its manifest asks, the program holds the node in its
 own table too; the shell destroys it through its own node, which the program
@@ -1019,39 +1012,35 @@ Rough edges:
 ### 3.6 Hardware trap and interrupt handling
 
 Interrupts and faults are routed differently. Every interrupt that leaves
-the kernel wakes the scheduler's interrupt handler thread. A synchronous
-fault goes to **the compartment that raised it**, never to a global handler.
+the kernel returns control to the hart's runner thread (`sys_thread_run`). A
+synchronous fault goes to **the compartment that raised it**, never to a
+global handler.
 
 #### Interrupts (`include/signetos/irq.hpp`)
 
-1. **One handler thread per hart, installed by `init`:** the timer (the
-   kernel tick) and the external interrupt (every PLIC device) both go to
-   the scheduler, which owns the PLIC. The software interrupt is the
-   kernel's own cross-hart poke, and nothing else can fire. `init` creates
-   an ordinary thread on the scheduler's interrupt entry and installs it
-   with `sys_trap_install(thread)`, for the hart it runs on (the only one
-   that runs threads). From then on that hart holds the thread, so nothing
-   can switch to it. There is no table, no unbind and no rebinding.
-2. **Authority:** the `sys_trap_install` gate itself. `init` is seeded with
-   every syscall gate and hands this one to nobody. A hart's handler is
-   installed once (`Busy` afterwards). If it ends, that hart's interrupts are
-   silenced where they arrive. `sys_trap_wait` needs no authority: only the
-   hart's handler, while it handles an interrupt, can use it.
-3. **Delivery:** the interrupted thread stays parked in its trap frame, the
-   same way `sys_thread_switch` parks a thread, and the handler thread is
-   resumed from its `sys_trap_wait`, masked, with an `irq::Event` (cause,
-   interrupted tid, pager tid) written to its stack. The cause is
-   `IRQ_M_TIMER`, `IRQ_M_EXT`, or `PAGE_WAIT` for a thread that must wait
-   for a page (§8). The first interrupt only starts the handler, at its
-   entry, and is not reported. The kernel re-arms the tick before each
-   timer wake. Nothing runs on the interrupted thread, so an interrupt
-   never ends it.
-4. **Resolution:** the handler calls `sys_trap_wait(next, &event)` again;
-   the kernel runs `next` (or the interrupted thread, if `next` cannot run)
-   and parks the handler until the next interrupt. The interrupted thread
-   is released only then, once the hart is off its kernel stack. On a
-   device interrupt the handler only wakes the driver thread waiting in
-   `sched.irq_wait`.
+1. **Synchronous runner model:** the timer and the external interrupt (every
+   PLIC device) both go to the scheduler, which owns the PLIC. The software
+   interrupt (`IRQ_M_SOFT`) is the kernel's own cross-hart poke, and stays
+   enabled in `mie` at all times. There is no separate interrupt handler
+   thread: each hart's scheduler thread runs a target with
+   `sys_thread_run(thread, deadline, &event)` (or idles in `wfi` when
+   `thread` is null).
+2. **Authority:** only `sched` holds the `sys_thread_run` and
+   `sys_thread_yield` gates (`init` scrubs both from its table right after
+   starting `sched`). Timer and external interrupts stay masked in `mie`
+   while the scheduler itself runs, and are armed only inside
+   `sys_thread_run`.
+3. **Delivery:** on a timer deadline (`IRQ_M_TIMER`), device interrupt
+   (`IRQ_M_EXT`), page wait (`TRAP_FUTEX`), `sys_thread_yield` (`TRAP_YIELD`),
+   or exit (`TRAP_EXIT`), the kernel saves the target thread in its own spill
+   area (releasing it), disarms timer and external interrupts, writes an
+   `irq::Event` (`cause`, `aux`, `aux2`) to the runner's stack, and resumes
+   the runner from `sys_thread_run`. Nothing runs on the interrupted thread,
+   so an interrupt never ends it.
+4. **Resolution:** back in `sched.run`, if `cause == IRQ_M_EXT`, `sched`
+   claims pending PLIC sources and wakes each waiting driver thread
+   (`sched.irq_wait`), then bills the slice, picks the next thread, and calls
+   `sys_thread_run` again.
 
 #### Per-compartment faults (`include/signetos/fault.hpp`)
 
@@ -1417,17 +1406,11 @@ null-on-refusal results the former `sys_type_mint`, `sys_type_derive`,
 | Syscall | Behaviour |
 | --- | --- |
 | `capability_thread_t sys_thread_create(thread_mem_quota, stack_size, entry_point, initial_arg)` | `entry_point` is an `EntryPoint` and `initial_arg` must be global. Returns a suspended handle with both rights. |
-| `void sys_thread_exit(status)` | Tears down the thread and returns to the host context. The scheduler is not notified directly: it is re-dispatched and notices the exit (§2.6). |
+| `void sys_thread_exit(status)` | Tears down the thread and returns `TRAP_EXIT` to the hart's runner (`sys_thread_run`), or returns to host context if there is none (§2.6). |
 | `uint64_t sys_thread_kill(thread)` | `Permit_Store`. §2.3. Returns a `Status`: `InvalidCapability` if not live or already ending. |
-| `uint64_t sys_thread_switch(thread)` | `Permit_Load`. Parks the caller; returns 0 when resumed, or a `Status` if refused. |
+| `uint64_t sys_thread_run(thread, deadline, event)` | `Permit_Load` (or null `thread` to `wfi`-idle). §3.6. Arms the hart's timer for `deadline` and external IRQs, runs `thread` until an interrupt, deadline, yield, page wait, or exit stops it, writes an `irq::Event` to `event` on the caller's stack, and returns 0 (or a `Status` if refused). Only `sched` holds the gate. |
+| `uint64_t sys_thread_yield()` | Parks the running thread and returns `TRAP_YIELD` to its runner's `sys_thread_run`; returns 0 when next run. Only `sched` holds the gate. |
 | `uint64_t sys_thread_tid(thread)` | The kernel tid, or 0. |
-
-### 5.6 Traps and interrupts
-
-| Syscall | Behaviour |
-| --- | --- |
-| `uint64_t sys_trap_install(thread)` | §3.6. Makes `thread`, which has never run, this hart's interrupt handler. Once per hart (`Busy` afterwards); a thread that has run is `InvalidCapability`. Only `init` holds the gate. Returns a `Status`. |
-| `uint64_t sys_trap_wait(next, event)` | §3.6. The handler's wait: runs `next` (or the interrupted thread), parks the handler, and returns 0 at the next interrupt with an `irq::Event` written to `event`, which must lie on the handler's own stack. `InvalidCapability` at once if the caller is not the hart's handler handling an interrupt. Only `sched` asks for the gate. |
 
 The kernel's `Status` codes are defined in `types.hpp`. Only the few noted
 above ever reach user space.
@@ -1583,7 +1566,7 @@ still works from page-granular `sys_vm_allocate` and static arrays.
 | `sched.thread_register` | Register a thread under a node, or move a stopped thread onto one. The thread is unregistered automatically when it exits. |
 | `sched.yield` | Charge the running node and pick again. |
 | `sched.block` | Sleep until woken or until an optional timeout. A wake that arrives before the block is remembered. A woken thread runs when it is next picked, so not before its node has budget. It may return spuriously, so callers loop. The caller's tid, which `wake` takes, is in `utidc` (`runtime.hpp`, `self_tid`). |
-| `sched.wake` | Wake a tid. Safe to call from the interrupt handler. **Unprotected**: anyone holding the entry and a tid can wake that thread. |
+| `sched.wake` | Wake a tid. **Unprotected**: anyone holding the entry and a tid can wake that thread. |
 | `sched.thread_kill` | `sys_thread_kill`, then wake the thread. From then on its `block` returns `SCHED_KILLED` without sleeping, so a callee waiting on its behalf returns, and the thread ends once back in its own code (§2.3). A stopped thread is put on the caller's node first, so this is called from thread context. |
 | `sched.lock_wait` | Wait for a lock whose word showed it taken, lending the owner this thread's time meanwhile (§2.6). |
 | `sched.lock_wake` | Release a lock that has waiters, handing it to the next of them. |
@@ -1662,7 +1645,7 @@ switcher and the trap path keep those registers a thread's own).
 | --- | --- |
 | 0 | `init`'s own handle |
 | `RW_SLOT_VM_QUOTA` | The root `QuotaVm` |
-| `RW_SLOT_SYSCALL_BASE` … | One `EntryPoint` per syscall. `init` passes most on through manifests; `trap_install` it keeps (§3.6) |
+| `RW_SLOT_SYSCALL_BASE` … | One `EntryPoint` per syscall. `init` passes them on through manifests and scrubs boot-only/exclusive gates once handed out (§3.6) |
 | `RW_SLOT_THREAD_QUOTA` | The root `QuotaThreadMem` |
 | `RW_SLOT_OTYPE_SCHED`, `RW_SLOT_OTYPE_DISK` | Hardware `Seal|Unseal` authorities for `OType::QuotaSched` and `OType::QuotaDisk` |
 | `RW_SLOT_SEAL_QUOTA_HEAP`, `RW_SLOT_SEAL_HEAP_ALLOC` | Hardware `Seal` and `Unseal` authorities for `OType::QuotaHeap` and `OType::HeapAllocation`, which `init` hands to the heap service and to nobody else (§5.7.1) |

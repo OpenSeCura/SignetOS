@@ -15,58 +15,62 @@
  */
 
 /*
- * irq.cpp - The interrupt handler, and every hart's interrupt state
- * (irq.hpp)
+ * irq.cpp - Per-hart interrupt state (irq.hpp)
  */
 
+#include <signetos/asm_macros.h>
 #include <signetos/hw/clint.hpp>
 #include <signetos/irq.hpp>
 #include <signetos/smp.hpp>
-#include <signetos/thread.hpp>
 
 namespace signetos::irq {
 namespace {
 
-// `mie` bits. `MIE_MSIE` and `MSTATUS_MPIE` come from asm_macros.h.
 constexpr uint64_t MIE_MTIE = 1ULL << 7;
 constexpr uint64_t MIE_MEIE = 1ULL << 11;
-
-uint64_t tick_ticks() { return clint::us_to_ticks(TICK_US); }
 
 }  // namespace
 
 void init_hart() {
-  // A known start: only the poke bit on, the timer off, and no poke pending
-  // (the one that started a secondary hart is still set, thread.cpp).
   clint::set_timer(clint::TIMER_OFF);
   clint::clear_ipi();
   __asm__ volatile("csrw mie, %0" : : "r"(static_cast<uint64_t>(MIE_MSIE)));
 }
 
-Status install(Capability thread) {
-  const Status s = thread::install_handler(thread);
-  if (s != Status::Ok) {
-    return s;
-  }
+void arm(uint64_t deadline) {
+  clint::set_timer(deadline);
   __asm__ volatile("csrs mie, %0" : : "r"(MIE_MEIE | MIE_MTIE));
-  rearm_tick();
-  return Status::Ok;
+}
+
+void disarm() {
+  clint::set_timer(clint::TIMER_OFF);
+  __asm__ volatile("csrc mie, %0" : : "r"(MIE_MEIE | MIE_MTIE));
+}
+
+uint64_t wait_idle(uint64_t deadline) {
+  arm(deadline);
+  uint64_t cause = IRQ_M_TIMER;
+  for (;;) {
+    uint64_t mip = 0;
+    __asm__ volatile("csrr %0, mip" : "=r"(mip));
+    if ((mip & MIE_MSIE) != 0) {
+      on_poke();
+      continue;
+    }
+    if ((mip & MIE_MEIE) != 0) {
+      cause = IRQ_M_EXT;
+      break;
+    }
+    if ((mip & MIE_MTIE) != 0) {
+      cause = IRQ_M_TIMER;
+      break;
+    }
+    __asm__ volatile("wfi");
+  }
+  disarm();
+  return cause;
 }
 
 void on_poke() { smp::on_poke(); }
-
-void rearm_tick() { clint::set_timer(clint::now() + tick_ticks()); }
-
-void silence(uint64_t irq) {
-  if (irq == IRQ_M_TIMER) {
-    // MTIP can only be cleared by reprogramming the timer.
-    clint::set_timer(clint::TIMER_OFF);
-    __asm__ volatile("csrc mie, %0" : : "r"(MIE_MTIE));
-  } else {
-    __asm__ volatile("csrc mie, %0"
-                     :
-                     : "r"(1ULL << (irq & ~trap::INTERRUPT_BIT)));
-  }
-}
 
 }  // namespace signetos::irq
